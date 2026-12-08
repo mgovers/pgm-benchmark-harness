@@ -36,6 +36,7 @@ The server prints:
 | stop now (current trial discarded) | `POST /stop {"mode": "immediate"}` |
 | progress | `GET /status`, `GET /` |
 | campaigns overview | `GET /campaigns` |
+| intermediate report | `POST /report/{campaign}/refresh?metric=wall` (or the *refresh report* button on the progress page), poll `GET /report-job`, open `GET /report/{campaign}` |
 | dry-run a plan | `GET /plans/overnight` or `uv run pgmbench plan overnight` |
 | exit server | `POST /shutdown` (or Ctrl+C: the current trial is discarded, finished ones are kept) |
 
@@ -212,6 +213,15 @@ uv run pgmbench report overnight-1
 # alongside a running benchmark: regenerate every 30 minutes (low priority, off the benchmark core, read-only)
 uv run pgmbench report overnight-1 --watch 30
 ```
+
+Or on demand from the running server: `POST /report/{campaign}/refresh?metric=wall|cycles|core` (also the
+*refresh report* button on the progress page). It runs the same CLI as a separate process at below-normal
+priority, off the benchmark core, reading the database read-only; never inside the server process, where it
+would compete with the runner thread. One job at a time (409), at most once per 5 minutes per campaign and
+metric (429). `GET /report-job` shows the job state, `results/<campaign>/report-job-<metric>.log` its output;
+`GET /report/{campaign}` returns the report with an `X-Report-Generated` header. Impact on a running benchmark:
+a few seconds to a minute of work on other cores; the shared L3 cache / memory bandwidth add a little noise to
+the reps running at that moment, equally for both variants (paired design), so noise, not bias.
 
 Writes `results/<campaign>/report.html` (also served at `http://127.0.0.1:8765/report/<campaign>` and linked
 from the progress page) and CSVs in `results/<campaign>/analysis/` (`cases`, `dimensions`, `effects`,

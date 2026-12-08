@@ -9,18 +9,23 @@ refreshes at most every 30 s, and the process runs off the benchmark core at bel
 
 from __future__ import annotations
 
+import datetime as dt
 import html
 import os
+import subprocess
+import sys
 import threading
 import time
 from typing import Literal
 
+import psutil
+
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from pgmbench import paths
+from pgmbench import paths, sysinfo
 from pgmbench.plan import expand, load_plan
 from pgmbench.runner import Runner, list_campaigns
 
@@ -32,6 +37,79 @@ app = FastAPI(
     version="0.1.0",
 )
 _exit_when_done = False
+
+REPORT_MIN_INTERVAL_S = 300  # at most one on-demand report per (campaign, metric) per 5 minutes
+
+
+class ReportJobs:
+    """On-demand report generation in a *separate* process (the `pgmbench report` CLI): below-normal priority
+    from birth, moved off the benchmark core, read-only DB access. Never inside the server process, where pandas
+    / plotly would compete for the GIL with the runner thread. At most one job at a time."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.job: dict = {}
+        self.last_start: dict[tuple[str, str], float] = {}
+
+    def _running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def state(self) -> dict:
+        with self.lock:
+            if not self.job:
+                return {"state": "idle"}
+            rc = self.proc.poll() if self.proc else None
+            return {**self.job, "state": "running" if rc is None else ("done" if rc == 0 else "failed"),
+                    "exit_code": rc}
+
+    def start(self, campaign: str, metric: str) -> dict:
+        with self.lock:
+            if self._running():
+                raise HTTPException(409, f"a report job is already running: {self.job}")
+            wait = self.last_start.get((campaign, metric), 0) + REPORT_MIN_INTERVAL_S - time.time()
+            if wait > 0:
+                raise HTTPException(429, f"report for {campaign!r} ({metric}) was requested less than "
+                                         f"{REPORT_MIN_INTERVAL_S // 60} min ago; retry in {wait:.0f} s",
+                                    headers={"Retry-After": str(int(wait) + 1)})
+            log = paths.RESULTS / campaign / f"report-job-{metric}.log"
+            flags = 0
+            if sys.platform == "win32":
+                flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
+            with log.open("w", encoding="utf-8") as fh:
+                self.proc = subprocess.Popen(
+                    [sys.executable, "-c", "from pgmbench.cli import main; main()", "report", campaign,
+                     "--metric", metric], stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    cwd=str(paths.ROOT), creationflags=flags)
+            try:  # off the benchmark core right away (the CLI also does this itself once imported)
+                _, others = sysinfo.pick_benchmark_cpu()
+                if others:
+                    psutil.Process(self.proc.pid).cpu_affinity(others)
+            except (psutil.Error, OSError):
+                pass
+            self.last_start[(campaign, metric)] = time.time()
+            self.job = {"campaign": campaign, "metric": metric, "pid": self.proc.pid,
+                        "started_at": dt.datetime.now().isoformat(timespec="seconds"), "log": str(log),
+                        "url": _report_url(campaign, metric)}
+            return {**self.job, "state": "running"}
+
+
+reports = ReportJobs()
+
+
+def _campaign_dir(campaign: str):
+    d = (paths.RESULTS / campaign).resolve()
+    if paths.RESULTS.resolve() not in d.parents or not (d / "results.sqlite").exists():
+        raise HTTPException(404, f"no campaign {campaign!r}")
+    return d
+
+
+def _report_file(campaign: str, metric: str):
+    return _campaign_dir(campaign) / ("report.html" if metric == "wall" else f"report-{metric}.html")
+
+
+def _report_url(campaign: str, metric: str) -> str:
+    return f"/report/{campaign}" + ("" if metric == "wall" else f"?metric={metric}")
 
 
 class StartRequest(BaseModel):
@@ -61,8 +139,17 @@ def index() -> str:
     tb = f"<pre>{html.escape(s['traceback'])}</pre>" if s.get("traceback") else ""
     camp = s.get("campaign")
     report_link = ""
-    if camp and (paths.RESULTS / camp / "report.html").exists():
-        report_link = f' &middot; <a href="/report/{html.escape(camp)}">analysis report</a>'
+    if camp:
+        f = paths.RESULTS / camp / "report.html"
+        c = html.escape(camp)
+        if f.exists():
+            age = (time.time() - f.stat().st_mtime) / 60
+            report_link = f' &middot; <a href="/report/{c}">analysis report</a> ({age:.0f} min old)'
+        if reports.state().get("state") == "running":
+            report_link += " &middot; report being generated..."
+        else:  # a plain form, so the page can POST without Swagger
+            report_link += (f' <form method="post" action="/report/{c}/refresh?redirect=true" '
+                            'style="display:inline"><button>refresh report</button></form>')
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">
 <title>pgmbench: {html.escape(str(s.get('state')))}</title>
@@ -118,12 +205,43 @@ def plan_info(plan: str) -> dict:
             "available": sorted(x.stem for x in paths.CONFIGS.glob("*.toml"))}
 
 
-@app.get("/report/{campaign}", summary="Latest analysis report (generate with `uv run pgmbench report <campaign>`)")
+@app.get("/report/{campaign}", summary="Latest generated analysis report (refresh: POST /report/{campaign}/refresh)")
 def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall"):
-    f = (paths.RESULTS / campaign / ("report.html" if metric == "wall" else f"report-{metric}.html")).resolve()
-    if paths.RESULTS.resolve() not in f.parents or not f.exists():
-        raise HTTPException(404, f"no report for {campaign!r}; run: uv run pgmbench report {campaign} --watch 30")
-    return FileResponse(f, media_type="text/html")
+    f = _report_file(campaign, metric)
+    if not f.exists():
+        raise HTTPException(404, f"no {metric} report for {campaign!r} yet: POST /report/{campaign}/refresh"
+                                 f"?metric={metric}, or run: uv run pgmbench report {campaign} --metric {metric}")
+    generated = dt.datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")
+    return FileResponse(f, media_type="text/html", headers={"X-Report-Generated": generated})
+
+
+@app.post("/report/{campaign}/refresh", summary="Generate a fresh report in a low-priority background process")
+def report_refresh(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", redirect: bool = False):
+    """Starts `pgmbench report <campaign> --metric <metric>` as a separate process: below-normal priority, off
+    the benchmark core, read-only on the database. Takes seconds to a minute depending on the amount of data.
+    The measurements see at most a little extra noise (shared cache / memory bandwidth), equally for both
+    variants. One job at a time (409 otherwise), at most once per 5 minutes per campaign and metric (429).
+    Poll GET /report-job, then open its url."""
+    _campaign_dir(campaign)
+    try:
+        job = reports.start(campaign, metric)
+    except HTTPException:
+        if redirect:  # from the progress page: go back, the page shows the job state
+            return RedirectResponse("/", status_code=303)
+        raise
+    return RedirectResponse("/", status_code=303) if redirect else job
+
+
+@app.get("/report-job", summary="State of the last on-demand report job")
+def report_job() -> dict:
+    s = reports.state()
+    if s.get("state") in ("done", "failed"):
+        try:
+            s["generated"] = dt.datetime.fromtimestamp(
+                _report_file(s["campaign"], s["metric"]).stat().st_mtime).isoformat(timespec="seconds")
+        except (OSError, HTTPException):
+            pass
+    return s
 
 
 @app.post("/shutdown", summary="Stop immediately (if running) and exit the server")
