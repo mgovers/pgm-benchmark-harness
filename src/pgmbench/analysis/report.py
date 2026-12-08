@@ -289,6 +289,112 @@ def aa_summary(ct: pd.DataFrame, s: stats.Settings) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# ------------------------------------------------------------------ significance tables
+SIGNIFICANT = ["regression", "possible regression", "possible improvement", "improvement"]
+_DARK = {"regression", "improvement", "equivalent", "error"}
+
+
+def _pct(r) -> str:
+    return "" if pd.isna(r) else f"{100 * (r - 1):+.2f}%"
+
+
+def _ci(lo, hi) -> str:
+    return "" if pd.isna(lo) or pd.isna(hi) else f"[{100 * (lo - 1):+.2f}, {100 * (hi - 1):+.2f}]%"
+
+
+def _q(q, alpha) -> str:
+    if pd.isna(q):
+        return ""
+    txt = "&lt;0.001" if q < 0.001 else f"{q:.3f}"
+    return f"<b>{txt}</b>" if q < alpha else txt
+
+
+def _verdict_cell(v: str) -> str:
+    color = stats.VERDICT_COLOR.get(v, "#eeeeee")
+    fg = "#fff" if v in _DARK else "#222"
+    return f'<td style="background:{color};color:{fg};text-align:center;white-space:nowrap">{html.escape(v)}</td>'
+
+
+def sig_table(df: pd.DataFrame, label_cols: list[str], n_col: str, n_label: str, s: stats.Settings,
+              extra: list[str] | None = None, max_rows: int = 600) -> str:
+    """Significance table: change and 90% CI in %, BH q-values per hypothesis (bold = significant), verdict."""
+    if df is None or df.empty:
+        return "<p><i>nothing to test yet</i></p>"
+    extra = extra or []
+    head = "".join(f"<th>{html.escape(c)}</th>" for c in label_cols) + (
+        f"<th>{n_label}</th><th>change</th><th>90% CI</th><th>q H_reg<br>(slower)</th><th>q H_imp<br>(faster)</th>"
+        f"<th>q H_equiv<br>(|Δ| &lt; {100 * s.margin:g}%)</th><th>verdict</th>"
+        + "".join(f"<th>{html.escape(c)}</th>" for c in extra))
+    rows = []
+    for _, r in df.head(max_rows).iterrows():
+        cells = "".join(f"<td style='text-align:left'>{html.escape(str(r[c]))}</td>" for c in label_cols)
+        cells += (f"<td>{r[n_col]}</td><td>{_pct(r.get('ratio'))}</td><td style='white-space:nowrap'>{_ci(r.get('ci90_lo'), r.get('ci90_hi'))}"
+                  f"</td><td>{_q(r.get('q_regression'), s.alpha)}</td><td>{_q(r.get('q_improvement'), s.alpha)}</td>"
+                  f"<td>{_q(r.get('q_equivalence'), s.alpha)}</td>{_verdict_cell(str(r.get('verdict')))}")
+        cells += "".join(f"<td>{html.escape(str(r[c]))}</td>" for c in extra)
+        rows.append(f"<tr>{cells}</tr>")
+    more = f"<p><i>{len(df) - max_rows} more rows in the CSV export</i></p>" if len(df) > max_rows else ""
+    return f"<table class=tbl><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>{more}"
+
+
+def _verdict_counts(g: pd.DataFrame) -> str:
+    c = g["verdict"].value_counts()
+    return ", ".join(f"{int(c[v])} {v}" for v in stats.VERDICT_ORDER if c.get(v, 0)) or "-"
+
+
+def significance_section(camp: Campaign, ct: pd.DataFrame, dims: pd.DataFrame, s: stats.Settings) -> str:
+    """Readiness, headline decisions (sym/asym x calculation type), significant findings."""
+    out = ["<h2>Significance summary</h2>"]
+    measured = ct if len(ct) else pd.DataFrame(columns=["low_n", "comparability", "trials"])
+    comparable = measured[measured["comparability"] == "comparable"]
+    tested = comparable[~comparable["low_n"]]
+    n_cases = len(camp.cases)
+    tdist = measured["trials"].value_counts().sort_index() if len(measured) else pd.Series(dtype=int)
+    tdist_txt = ", ".join(f"{int(k)} trial{'s' if k != 1 else ''}: {int(v)}" for k, v in tdist.items()) or "none"
+    out.append(f"<p><b>{len(tested)}</b> of {n_cases} cases are tested (comparable and ≥ {stats.MIN_TRIALS} trials; "
+               f"one trial per case per pass). Measured cases by trials so far: {tdist_txt}. "
+               f"{len(measured) - len(comparable)} measured cases are not comparable (iteration / result mismatch, "
+               "error) and are reported separately.</p>")
+    if tested.empty:
+        out.append(f"<p class=warn>No case has {stats.MIN_TRIALS} trials yet, so no hypothesis can be tested: "
+                   f"verdicts appear after pass {stats.MIN_TRIALS}. The figures further down that need trial-level "
+                   "data stay empty until then.</p>")
+        return "".join(out)
+
+    out.append(f"<h3>Headline: symmetric vs asymmetric, per calculation type</h3><p class=small>Cases as units: "
+               f"the change is the geometric mean over the tested cases of the row, with its 90% CI across cases. "
+               f"q-values are BH-adjusted p-values of the one-sided tests (bold = significant at "
+               f"{100 * s.alpha:g}% FDR); the verdict follows the decision rule below. The last column counts "
+               "the per-case verdicts in the row.</p>")
+    head = dims[dims["dimension"].isin(["sym", "sym x calc"])].copy() if len(dims) else pd.DataFrame()
+    if len(head):
+        head["group"] = head["value"].str.replace(" / ", " · ")
+        head = head.assign(_init=head["part"].str.startswith("init")).sort_values(
+            ["_init", "group"], kind="stable")  # calculation rows first, then model construction
+        head["per-case verdicts"] = [
+            _verdict_counts(tested[(np.where(tested["symmetric"], "sym", "asym") == r["value"].split(" / ")[0])
+                                   & ((tested["batch"] == "init") == r["part"].startswith("init"))
+                                   & ((r["dimension"] == "sym") | (tested["calc"] == r["value"].split(" / ")[-1]))])
+            for _, r in head.iterrows()]
+        out.append(sig_table(head, ["part", "group"], "cases", "cases", s, extra=["per-case verdicts"]))
+
+    sig_dims = dims[dims["verdict"].isin(SIGNIFICANT)] if len(dims) else dims
+    out.append(f"<h3>Significant findings</h3><p>Dimension rows with a significant regression or improvement: "
+               f"<b>{len(sig_dims)}</b> of {len(dims)} &middot; cases: <b>"
+               f"{int(tested['verdict'].isin(['regression', 'possible regression']).sum())}</b> (possible) "
+               f"regressions, <b>{int(tested['verdict'].isin(['improvement', 'possible improvement']).sum())}</b> "
+               f"(possible) improvements, <b>{int((tested['verdict'] == 'equivalent').sum())}</b> equivalent, "
+               f"<b>{int((tested['verdict'] == 'inconclusive').sum())}</b> inconclusive, of {len(tested)} tested "
+               "cases.</p>")
+    reg = tested[tested["verdict"].isin(["regression", "possible regression"])].sort_values("ratio", ascending=False)
+    if len(reg):
+        out.append("<p><b>Regressions</b> (slowest first; all in the per-case table below):</p>")
+        out.append(sig_table(reg, ["label"], "trials", "trials", s, max_rows=20))
+    else:
+        out.append("<p>No case shows a significant regression.</p>")
+    return "".join(out)
+
+
 # ------------------------------------------------------------------ report
 CSS = """body{font:14px system-ui,sans-serif;margin:1.5em auto;max-width:1500px;padding:0 1em;color:#222}
 h1{margin-bottom:0}h2{border-bottom:2px solid #ddd;padding-bottom:4px;margin-top:2em}
@@ -335,19 +441,30 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             if len(reps) and "noisy" in reps else "-", "sessions": len(camp.sessions)}
     parts.append("".join(f"<div class=kpi><b>{v}</b>{k}</div>" for k, v in kpis.items()))
 
+    dims = stats.dimension_table(ct, s) if len(ct) else pd.DataFrame()
+    parts.append(significance_section(camp, ct, dims, s))
+
+    a, d = f"{100 * s.alpha:g}%", f"{100 * s.margin:g}%"
+    rule = [("equivalent", f"q H_equiv &lt; {s.alpha:g} and the 90% CI inside ±{d} (checked first: a tiny but "
+                           "significant difference is still practically equivalent)"),
+            ("regression", f"q H_reg &lt; {s.alpha:g} and the 90% CI entirely above +{d}"),
+            ("possible regression", f"q H_reg &lt; {s.alpha:g}, but the 90% CI reaches below +{d}"),
+            ("improvement", f"q H_imp &lt; {s.alpha:g} and the 90% CI entirely below −{d}"),
+            ("possible improvement", f"q H_imp &lt; {s.alpha:g}, but the 90% CI reaches above −{d}"),
+            ("equivalent", f"otherwise, if q H_equiv &lt; {s.alpha:g}"),
+            ("inconclusive", "otherwise: the data cannot decide yet (more trials narrow the CI)"),
+            ("insufficient trials", f"fewer than {stats.MIN_TRIALS} trials: not tested")]
+    rule_rows = "".join(f"<tr>{_verdict_cell(v)}<td style='text-align:left'>{c}</td></tr>" for v, c in rule)
     parts.append(f"""<h2>Hypotheses and decision rule</h2><p>Per case, the unit is the <b>trial</b>: the paired
-    log-ratio ln(branch/main) of the medians of its interleaved reps. Over the trials of a case, one-sided t-tests
-    give p-values for <b>H_reg</b> (branch slower), <b>H_imp</b> (branch faster) and <b>H_equiv</b> (|change| &lt; δ,
-    TOST). These are Benjamini-Hochberg adjusted across all trial-level cases of the same comparability class
-    (false discovery rate {100 * s.alpha:g}% per hypothesis family). Verdicts, in this order:
-    <b>equivalent</b> (significant TOST and the 90% CI inside ±δ, even if a tiny difference is also significant)
-    &middot; <b>regression</b> / <b>improvement</b> (significant and the 90% CI beyond ±δ) &middot; <b>possible
-    regression / improvement</b> (significant, CI reaches inside ±δ) &middot; <b>equivalent</b> (significant TOST)
-    &middot; <b>inconclusive</b>. The same decision is made per dimension row, with cases as units and BH across
-    the rows. Cases with fewer than {stats.MIN_TRIALS}
-    trials get <b>insufficient trials</b> and are excluded from aggregates, models and plots. Only cases with identical
-    iteration counts (batch max and every checked scenario) and identical results (relative difference of mean u_pu
-    ≤ 1e-6) in both builds are <i>comparable</i>; mismatches are listed separately.</p>""")
+    log-ratio ln(branch/main) of the medians of its interleaved reps (one trial per pass). Over the trials of a case,
+    one-sided t-tests give p-values for <b>H_reg</b>: branch slower, <b>H_imp</b>: branch faster and <b>H_equiv</b>:
+    |change| &lt; δ = {d} (TOST, the larger of two one-sided p-values). Each hypothesis family is
+    Benjamini-Hochberg adjusted across all tested cases of the same comparability class, giving q-values that
+    control the false discovery rate at {a}. The verdict is the first matching rule:</p>
+    <table class=tbl style="margin-left:1em">{rule_rows}</table>
+    <p>The same rule decides each dimension row, with cases as units and BH across the rows. Only cases with
+    identical iteration counts (batch max and every checked scenario) and identical results (relative difference of
+    mean u_pu ≤ 1e-6) in both builds are <i>comparable</i> and tested; mismatches are listed separately.</p>""")
 
     parts.append("<h2>Progress</h2>")
     if len(camp.trials):
@@ -368,13 +485,19 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                          "it are not resolvable.</p>")
             parts.append(_table(aa, "{:.3g}"))
             aa.to_csv(out_dir / "aa_summary.csv", index=False)
-        dims = stats.dimension_table(ct, s)
-        parts.append("<h3>H_reg / H_imp / H_equiv per dimension</h3><p class=small>Cases as units "
-                     f"(comparable, ≥ {stats.MIN_TRIALS} trials): geometric mean ratio with 90% CI across cases, "
-                     "one-sided tests, BH across the rows, verdict as for cases. The population is the set of "
-                     "measured cases of this design, not all possible grids. A mean close to 1 can hide opposite "
-                     "effects in sub-groups: read the per-case verdict counts (#...) alongside.</p>")
-        parts.append(_table(dims))
+        parts.append("<h3>Significance per dimension (H_reg / H_imp / H_equiv)</h3><p class=small>Cases as units "
+                     f"(comparable, ≥ {stats.MIN_TRIALS} trials): geometric mean change with 90% CI across cases, "
+                     "one-sided tests, BH across all rows, verdict by the decision rule. The population is the set "
+                     "of measured cases of this design, not all possible grids. A mean close to 0 can hide opposite "
+                     "effects in sub-groups: read the per-case verdict counts alongside.</p>")
+        if len(dims):
+            dv = dims.copy()
+            dv["per-case verdicts"] = dv.apply(lambda r: ", ".join(
+                f"{int(r['#' + v])} {v}" for v in stats.VERDICT_ORDER if r.get("#" + v, 0)) or "-", axis=1)
+            parts.append(sig_table(dv, ["part", "dimension", "value"], "cases", "cases", s,
+                                   extra=["per-case verdicts"]))
+        else:
+            parts.append("<p><i>nothing to test yet</i></p>")
 
         if len(usable):
             parts.append("<h2>Distributions per dimension</h2>")
@@ -414,12 +537,24 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             for sym in (False, True):
                 parts.append(_fig_html(fig_forest(ct, sym, s.margin), first))
 
-        cols = ["case_id", "verdict", "ratio", "ci90_lo", "ci90_hi", "trials", "q_regression", "q_improvement",
-                "q_equivalence", "main_s", "branch_s", "noisy_frac", "comparability", "iter_check"]
-        notable = ct[ct["verdict"].isin(["regression", "possible regression", "improvement",
-                                         "possible improvement"])].sort_values("ratio", ascending=False)
-        parts.append(f"<details><summary>Significant cases ({len(notable)}), slowest branch first</summary>"
-                     + _table(notable[[c for c in cols if c in ct.columns]]) + "</details>")
+        tested = usable.copy()
+        if len(tested):
+            rank = {v: i for i, v in enumerate(SIGNIFICANT[:2] + ["inconclusive", "equivalent"] + SIGNIFICANT[2:][::-1])}
+            tested["_r"] = tested["verdict"].map(rank).fillna(99)
+            tested = tested.sort_values(["_r", "ratio"], ascending=[True, False])
+            tested["main"] = tested["main_s"].map(lambda x: f"{1e3 * x:.3g} ms")
+            tested["branch"] = tested["branch_s"].map(lambda x: f"{1e3 * x:.3g} ms")
+            tested["iter check"] = tested["iter_check"].fillna("")
+        parts.append(f"<details open><summary>Per-case significance ({len(tested)} tested cases: regressions "
+                     "first, then inconclusive, equivalent, improvements)</summary>"
+                     + sig_table(tested, ["label"], "trials", "trials", s, extra=["main", "branch", "iter check"])
+                     + "</details>")
+        sig_cols = ["case_id", "label", "verdict", "ratio", "ci90_lo", "ci90_hi", "trials", "p_regression",
+                    "p_improvement", "p_equivalence", "q_regression", "q_improvement", "q_equivalence", "sd_pct",
+                    "main_s", "branch_s", "comparability", "iter_check"]
+        ct[[c for c in sig_cols if c in ct.columns]].to_csv(out_dir / "significance_cases.csv", index=False)
+        if len(dims):
+            dims.to_csv(out_dir / "significance_dimensions.csv", index=False)
 
         mm = ct[ct["comparability"].isin(["iter_mismatch", "result_mismatch"])]
         parts.append(f"<h2>Iteration / result mismatches ({len(mm)} cases, analysed separately)</h2>")

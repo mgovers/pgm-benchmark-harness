@@ -229,6 +229,18 @@ from the progress page) and CSVs in `results/<campaign>/analysis/` (`cases`, `di
 are written to `report-<metric>.html` / `analysis-<metric>/` and served at
 `/report/<campaign>?metric=<metric>`), `--margin 0.01` (equivalence margin δ), `--keep-noisy`. A/A campaigns also get `aa_summary.csv`.
 
+The report opens with a **significance summary** (in intermediate and final reports alike):
+
+* readiness: how many cases are tested (comparable, ≥ 3 trials) and how many trials the measured cases have;
+  before pass 3 it says that no hypothesis can be tested yet
+* headline table per symmetry x calculation type (and model construction): change in % with 90% CI, the
+  BH q-values for H_reg / H_imp / H_equiv (bold = significant), the verdict, and the per-case verdict counts
+* significant findings: counts per verdict and every (possible) regression
+
+Further down: the decision rule as a table, the same significance table for every dimension row, and a per-case
+significance table (regressions first). CSV: `significance_cases.csv` (p- and q-values per case) and
+`significance_dimensions.csv`.
+
 Statistics (`analysis/stats.py`):
 
 * unit = trial: paired log-ratio ln(median branch / median main) of the interleaved reps of one trial.
