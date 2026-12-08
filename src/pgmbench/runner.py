@@ -136,6 +136,16 @@ class Worker:
                 psutil.Process(pid).kill()
             except (psutil.Error, OSError):
                 pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        # close our end of stdin now: otherwise the garbage collector later tries to flush it into the dead
+        # pipe and prints "Exception ignored while finalizing file ... OSError: [Errno 22]" (harmless, noisy)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
 
     def close(self):
         try:
@@ -307,10 +317,10 @@ class Runner:
         raise RuntimeError(f"could not start workers: {last}")
 
     def _stop_reason(self, stop_dt) -> str | None:
+        if stop_dt and dt.datetime.now() >= stop_dt:  # first: the watchdog also sets stop_mode at the deadline
+            return "stop time reached"
         if self.stop_mode:
             return f"stopped ({self.stop_mode})"
-        if stop_dt and dt.datetime.now() >= stop_dt:
-            return "stop time reached"
         return None
 
     def _start_watchdog(self, stop_dt, token):
