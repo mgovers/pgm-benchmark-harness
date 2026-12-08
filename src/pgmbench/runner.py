@@ -126,8 +126,12 @@ class Runner:
               allow_rebuilt: bool = False) -> dict:
         if self.running():
             raise RuntimeError("a campaign is already running; stop it first")
-        stop_dt = sysinfo.parse_stop_at(stop_at)
         store, plan = self._open_campaign(campaign, plan_name, allow_rebuilt)  # validation errors -> caller
+        try:  # explicit stop_at wins; otherwise the plan's pre-configured one (if any)
+            stop_dt = sysinfo.parse_stop_at(stop_at or plan.raw.get("plan", {}).get("stop_at"))
+        except ValueError:
+            store.close()
+            raise
         if passes is not None:
             plan.passes = passes
         self.stop_mode = None

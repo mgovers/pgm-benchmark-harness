@@ -30,7 +30,7 @@ The server prints:
 
 | action | request |
 |---|---|
-| start new campaign | `POST /start {"campaign": "overnight-1", "plan": "overnight", "stop_at": "07:30"}` |
+| start new campaign | `POST /start {"campaign": "overnight-1", "plan": "overnight"}` (stops at the plan's `stop_at = "07:30"`; override with `"stop_at"`, `"never"` disables) |
 | resume (next evening) | `POST /start {"campaign": "overnight-1", "stop_at": "07:30"}` |
 | stop after current trial | `POST /stop {"mode": "graceful"}` |
 | stop now (current trial discarded) | `POST /stop {"mode": "immediate"}` |

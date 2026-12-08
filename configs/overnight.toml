@@ -20,6 +20,8 @@ max_rep_seconds = 20
 rep_timeout_factor = 15
 validate_samples = 8
 cost_budget = 1.5e7
+# pre-configured stop time (next occurrence, local time); overridden by --stop-at / "stop_at" in POST /start
+stop_at = "07:30"
 
 [dims]
 calc = ["pf", "se", "sc"]

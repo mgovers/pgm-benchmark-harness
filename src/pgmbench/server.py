@@ -37,7 +37,8 @@ _exit_when_done = False
 class StartRequest(BaseModel):
     campaign: str = Field(description="campaign name (results/<campaign>/); an existing campaign is resumed")
     plan: str | None = Field(None, description="plan in configs/ (required for a new campaign, optional on resume)")
-    stop_at: str | None = Field(None, description="'07:30' (next occurrence), '+8h', '+90m' or ISO datetime")
+    stop_at: str | None = Field(None, description="'07:30' (next occurrence), '+8h', '+90m', ISO datetime or 'never'; "
+                                "default: the plan's stop_at, if any")
     passes: int | None = Field(None, description="override the plan's number of passes (0 = until stopped)")
     allow_rebuilt: bool = Field(False, description="resume even though the wheels changed (not apples-to-apples!)")
 
@@ -138,8 +139,9 @@ def serve(host: str, port: int, start: str | None = None, plan: str | None = Non
     print(f"\n  progress page : {base}/\n  API (Swagger) : {base}/docs\n  status JSON   : {base}/status\n", flush=True)
     if start:
         try:
-            runner.start(start, plan, stop_at)
-            print(f"  started campaign {start!r} (plan {plan!r}, stop at {stop_at or 'never'})\n", flush=True)
+            st = runner.start(start, plan, stop_at)
+            print(f"  started campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
+                  "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n", flush=True)
         except (RuntimeError, ValueError, FileNotFoundError) as e:
             print(f"  could not start: {e}\n", flush=True)
     if exit_when_done:

@@ -95,11 +95,13 @@ def host_info() -> dict:
 
 
 def parse_stop_at(value: str | None, now: dt.datetime | None = None) -> dt.datetime | None:
-    """'07:30' -> next occurrence of 07:30 local time; ISO datetimes are taken literally; '+8h'/'+90m' relative."""
+    """'never' -> None; '07:30' -> next occurrence of 07:30 local time; ISO datetimes are taken literally; '+8h'/'+90m' relative."""
     if not value:
         return None
     now = now or dt.datetime.now()
     value = value.strip()
+    if value.lower() in ("never", "none", ""):
+        return None
     if value.startswith("+"):
         num, unit = float(value[1:-1]), value[-1].lower()
         return now + dt.timedelta(hours=num) if unit == "h" else now + dt.timedelta(minutes=num)
