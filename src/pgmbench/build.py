@@ -152,3 +152,45 @@ def load_build_infos(variants: list[str]) -> dict[str, dict]:
             raise FileNotFoundError(f"variant {v!r} is not built; run `uv run pgmbench build` first")
         infos[v] = json.loads(p.read_text())
     return infos
+
+
+# ------------------------------------------------------------------ A/A control env
+AA_ENV = "main-aa"
+
+
+def _pgm_binaries(env: Path) -> dict[str, str]:
+    """sha256 of every file of the installed power_grid_model package (relative path -> hash)."""
+    pkg = next((env / "Lib" / "site-packages").glob("power_grid_model"))
+    return {str(p.relative_to(pkg)): _sha256(p) for p in sorted(pkg.rglob("*")) if p.is_file()
+            and "__pycache__" not in p.parts}
+
+
+def ensure_aa_env() -> dict:
+    """envs/main-aa: the *same* main wheel installed as separate file copies (``--link-mode copy``). Two
+    processes loading one DLL file share its physical code pages, which A/B never can (different builds);
+    separate copies make the A/A control see the same memory situation as A/B. Byte-identity with
+    envs/main is verified. Recreated whenever main's wheel changes."""
+    main = load_build_infos(["main"])["main"]
+    info_path = paths.build_info_path(AA_ENV)
+    if info_path.exists():
+        info = json.loads(info_path.read_text())
+        if info.get("wheel_sha256") == main["wheel_sha256"] and paths.env_python(AA_ENV).exists():
+            return info
+    wheel = paths.BUILDS / "main" / "dist" / main["wheel"]
+    if _sha256(wheel) != main["wheel_sha256"]:
+        raise RuntimeError(f"{wheel} does not match envs/main's wheel hash; rebuild main first")
+    numpy_version = subprocess.run([str(paths.env_python("main")), "-I", "-c", "import numpy; print(numpy.__version__)"],
+                                   check=True, capture_output=True, text=True).stdout.strip()
+    env = paths.ENVS / AA_ENV
+    if env.exists():
+        shutil.rmtree(env)
+    print(f"[{AA_ENV}] creating A/A copy of envs/main (separate file copies of the same wheel)")
+    subprocess.run(["uv", "venv", "--python", PYTHON_VERSION, str(env)], check=True, capture_output=True)
+    subprocess.run(["uv", "pip", "install", "--link-mode", "copy", "--python", str(paths.env_python(AA_ENV)),
+                    str(wheel), f"numpy=={numpy_version}"], check=True, capture_output=True)
+    if _pgm_binaries(env) != _pgm_binaries(paths.ENVS / "main"):
+        raise RuntimeError(f"envs/{AA_ENV} is not byte-identical to envs/main")
+    info = {**main, "variant": AA_ENV, "copy_of": "main", "link_mode": "copy",
+            "built_at": dt.datetime.now().isoformat(timespec="seconds")}
+    info_path.write_text(json.dumps(info, indent=2))
+    return info

@@ -39,7 +39,7 @@ ITERATIVE = {("pf", "newton_raphson"), ("pf", "iterative_current"), ("se", "iter
              ("se", "newton_raphson")}
 
 PLAN_KEYS = ("seed", "reps", "core_reps", "warmup", "passes", "cooldown_s", "max_rep_seconds",
-             "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at")
+             "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at", "aa")
 
 
 @dataclass
@@ -56,6 +56,7 @@ class Plan:
     validate_samples: int = 32
     cost_budget: float = 5e6  # microseconds per repetition (estimated)
     stop_at: str | None = None
+    aa: bool = False  # A/A control: the 'branch' slot runs the main build too (calibrates false positives)
     dims: dict = field(default_factory=dict)
     methods: dict = field(default_factory=lambda: dict(ALL_METHODS))
     raw: dict = field(default_factory=dict)
@@ -64,16 +65,26 @@ class Plan:
     def unlimited(self) -> bool:
         return self.passes <= 0
 
+    @property
+    def slot_envs(self) -> dict[str, str]:
+        """Measurement slot -> build (envs/<build>). Slots keep their names so the analysis is identical."""
+        return {"main": "main", "branch": "main-aa" if self.aa else "branch"}
+
 
 def _apply(plan: Plan, raw: dict) -> Plan:
     cfg = raw.get("plan", {})
     for k in PLAN_KEYS:
         if k in cfg:
             setattr(plan, k, cfg[k])
+    if not isinstance(plan.aa, bool):
+        raise ValueError("aa must be true or false")
     if plan.reps < 3:
         raise ValueError("reps must be >= 3")
     if plan.core_reps not in (0,) and plan.core_reps < 3:
         raise ValueError("core_reps must be 0 or >= 3")
+    if plan.reps % 2 == 0 or (plan.core_reps and plan.core_reps % 2 == 0):
+        raise ValueError("reps and core_reps must be odd: ABAB.. pairs with alternating order then give both "
+                         "variants the same number of reps that directly follow a rep of the same variant")
     plan.dims = raw["dims"]
     if "methods" in raw:
         plan.methods = raw["methods"]
@@ -147,6 +158,8 @@ def expand(plan: Plan) -> list[dict]:
     ):
         if batch == "init" and float(ls) != 1.0:
             continue  # model construction does not depend on the loading
+        if batch == "init" and calc == "pf" and not sym:
+            continue  # pf inputs do not depend on `symmetric`: the asym init case would duplicate the sym one
         methods = ["-"] if batch == "init" else plan.methods.get(calc, ALL_METHODS[calc])
         for method in methods:
             c = {"calc": calc, "method": method, "symmetric": bool(sym), "topology": topo, "n_nodes": int(n),
@@ -175,9 +188,10 @@ def _bval(b) -> int:
 
 
 def dominates(big: dict, small: dict) -> bool:
-    """True if `big` is at least as expensive as `small` along n_nodes and batch, all else equal."""
+    """True if `big` is at least as expensive as `small` along n_nodes, batch and load_scale (more load ->
+    at least as many iterations), all else equal."""
     keys = ("calc", "method", "symmetric", "topology", "threading")
-    if any(big[k] != small[k] for k in keys) or big.get("load_scale", 1.0) != small.get("load_scale", 1.0):
+    if any(big[k] != small[k] for k in keys) or big.get("load_scale", 1.0) < small.get("load_scale", 1.0):
         return False
     return big["n_nodes"] >= small["n_nodes"] and _bval(big["batch"]) >= _bval(small["batch"])
 

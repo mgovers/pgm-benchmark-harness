@@ -26,6 +26,8 @@ def main(argv: list[str] | None = None) -> None:
     p_serve.add_argument("--plan", default=None,
                          help="plan name (configs/<plan>.toml): required to create a campaign, optional to resume")
     p_serve.add_argument("--stop-at", help="local wall-clock stop time for --start, e.g. 07:30")
+    p_serve.add_argument("--aa", action="store_true", default=None,
+                         help="new campaign as A/A control: the main build in both slots")
     p_serve.add_argument("--exit-when-done", action="store_true", help="shut the server down when the run ends")
 
     p_plan = sub.add_parser("plan", help="print the cases a plan expands to (dry run)")
@@ -52,7 +54,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "serve":
         from pgmbench.server import serve
 
-        serve(args.host, args.port, start=args.start, plan=args.plan, stop_at=args.stop_at,
+        serve(args.host, args.port, start=args.start, plan=args.plan, stop_at=args.stop_at, aa=args.aa,
               exit_when_done=args.exit_when_done)
     elif args.command == "plan":
         from pgmbench.plan import describe_plan

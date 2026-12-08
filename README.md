@@ -57,9 +57,28 @@ Plans (`configs/*.toml`):
 * `overnight`: the full scaling study (10 to 100k nodes, init-only to 10k scenarios, cost-capped, about 2 h per
   pass), `passes = 0` = keep re-measuring until stopped
 
-Plan keys: `reps` / `core_reps` (timed reps per variant per trial, without and with PGM's benchmark logger),
+Plan keys: `reps` / `core_reps` (timed reps per variant per trial, without and with PGM's benchmark logger;
+odd numbers, see below),
 `warmup`, `passes`, `cooldown_s` (pause between trials), `max_rep_seconds`, `rep_timeout_factor`,
 `validate_samples`, `cost_budget` (µs per rep), `stop_at`; dimensions under `[dims]`.
+
+### A/A control
+
+Run the same plan with the **main build in both slots** to check the statistics before trusting an A/B
+result:
+
+```powershell
+uv run pgmbench serve --start smoke-aa-1 --plan smoke --aa --exit-when-done
+```
+
+(or `"aa": true` in `POST /start`, or `aa = true` in the plan). The flag is frozen into the campaign and cannot
+change on resume. The second slot runs `envs/main-aa`: the same main wheel installed as separate file copies
+(created automatically, verified byte-identical). Two processes loading the *same* DLL file would share its
+physical code pages, which an A/B run never does, so a same-venv A/A would understate the A/B noise.
+Everything else (ABAB order, pinning, validation) is identical to an A/B run. The report then shows a banner
+and an *A/A false discoveries and resolution* table: the share of cases with a significant verdict (BH controls
+each one-sided family at 5%, so expect at most about 10%, typically far less) and the median 90% CI half-width,
+i.e. the effect size this design can resolve per case with the number of trials collected.
 
 ## What is measured
 
@@ -72,7 +91,8 @@ circuit: three-phase vs single-phase-to-ground fault) x `topology` x `n_nodes` x
   close small local loops within a feeder: node s to s+3), `heavy` (square lattice: transmission-like, many
   cycles, significant LU fill-in).
 * **load_scale**: multiplies all loads (1 = lightly loaded; 20 gives u_min of about 0.86-0.98 p.u. depending on
-  the topology), so iterative methods need more iterations. Init-only cases use load_scale 1 only.
+  the topology), so iterative methods need more iterations. Init-only cases use load_scale 1 only, and pf
+  init-only cases only `symmetric = true` (pf inputs do not depend on it, so the asym case would be a duplicate).
 * **batch**: `init` (model construction only), `single` (no update dataset), or `k` scenarios (batch update of
   all loads for PF, all power sensors for SE, fault location and impedance for SC).
 * Every non-source node has a `sym_load`, and every 10th node also an `asym_load`, so the changed `asym_*`
@@ -84,8 +104,9 @@ A case is dropped at plan time if its estimated time per rep exceeds `cost_budge
 `plan.py`, calibrated on the probe runs: a planning heuristic, not a measurement). At run time, a case whose
 median rep is slower than `max_rep_seconds` is still measured, but every case that dominates it (same
 everything, with n_nodes, batch and load_scale at least as large) is skipped. A case that times out is
-pruned together with its dominating cases; a case whose worker crashes twice is pruned on its own (a crash
-says nothing about larger cases). The remaining cases span the (n_nodes x batch) plane per (calc, method, symmetry, topology), which
+pruned together with its dominating cases; a case whose worker crashes twice (counted over all sessions) is
+pruned on its own (a crash says nothing about larger cases). After a crash or timeout both workers are
+restarted and the run continues. The remaining cases span the (n_nodes x batch) plane per (calc, method, symmetry, topology), which
 is what a scaling fit `t ~ a + b*n + c*n*s (+ mesh terms)` needs, without the full factorial.
 
 ### One trial (= one case in one pass)
@@ -97,12 +118,15 @@ is what a scaling fit `t ~ a + b*n + c*n*s (+ mesh terms)` needs, without the fu
    scenarios, otherwise of a seeded sample of that size (always including scenario 0), each run on its own;
    plus a small numeric summary of the results.
 3. Warmup: `warmup` reps per variant (discarded).
-4. `reps` (≥ 3) timed repetitions per variant, **interleaved ABBA** with a seeded random first variant. Each rep
+4. `reps` (odd, ≥ 3) timed repetitions per variant, **interleaved in alternating pairs** (AB BA AB ...). The
+   first variant alternates between the passes of a case (start seeded by the case), so a first-mover effect
+   cancels over pairs of trials; odd `reps` give both variants equally many reps that directly follow a rep of
+   the same variant (a warm-cache effect of about 1% was measured in A/A). Each rep
    times `PowerGridModel(input)` (init) and `calculate_*` (calc) separately: wall time (`perf_counter`) and
    process CPU time in TSC reference cycles (`QueryProcessCycleTime`: stops while the process is descheduled,
    but counts at the constant TSC rate, not the actual core clock), plus the average utilisation of the other
    cores during the rep.
-5. `core_reps` more ABBA reps with PGM's benchmark logger registered, recording PGM's own C++ timings:
+5. `core_reps` (odd) more alternating reps with PGM's benchmark logger registered, recording PGM's own C++ timings:
    model construction (event 1000) and calculation (1200 for a batch; 2000 + 3000 + 4000 for a single
    calculation). This is the `core` metric; it excludes the Python wrapper and dataset conversion.
 6. The trial and all its measurements are committed in one transaction. Cancelled trials leave nothing behind.
@@ -121,7 +145,8 @@ is what a scaling fit `t ~ a + b*n + c*n*s (+ mesh terms)` needs, without the fu
 * Paired, interleaved design: background bursts and thermal/frequency drift hit both variants alike, so
   per-trial ratios `branch/main` are far more stable than absolute times.
 * Breadth-first passes spread the trials of a case over the whole night, so one noisy period hits at most
-  one trial per case. `sys_cpu_pct` and the scheduled fraction (see the analysis) flag contaminated reps.
+  one trial per case. The scheduled fraction (see the analysis) flags contaminated reps; `sys_cpu_pct` is
+  recorded for manual inspection but not used by the analysis.
 * `threading = -1` (sequential) by default, so a single core is enough and timings are not affected by
   scheduling of the batch thread pool.
 
@@ -134,10 +159,12 @@ implementation), so for edge cases iterative methods may stop after a different 
 * `comparable`: same batch max iteration count and same iteration count for every checked scenario
   (non-iterative methods are always comparable),
 * `iter_mismatch`: analyse separately (or aggregate only over many scenarios),
+* `iter_unknown`: an iterative method without an iteration count in one build (never silently comparable),
 * `error`: a calculation error in at least one variant.
 
 The analysis adds `result_mismatch`: equal iterations, but the mean u_pu of a checked scenario differs by more
-than 1e-6 (relative) between the builds.
+than 1e-6 (relative) between the builds, or is missing / not finite in one of them. For batches larger than
+`validate_samples` the scenario check is a sample: the `iter_check` column says `all` or `sampled`.
 
 ## Data layout
 
@@ -190,7 +217,7 @@ Writes `results/<campaign>/report.html` (also served at `http://127.0.0.1:8765/r
 from the progress page) and CSVs in `results/<campaign>/analysis/` (`cases`, `dimensions`, `effects`,
 `scaling_trend`, `scaling_fit`, `trials`). Options: `--metric wall|cycles|core` (default wall; the others
 are written to `report-<metric>.html` / `analysis-<metric>/` and served at
-`/report/<campaign>?metric=<metric>`), `--margin 0.01` (equivalence margin δ), `--keep-noisy`.
+`/report/<campaign>?metric=<metric>`), `--margin 0.01` (equivalence margin δ), `--keep-noisy`. A/A campaigns also get `aa_summary.csv`.
 
 Statistics (`analysis/stats.py`):
 
@@ -198,20 +225,23 @@ Statistics (`analysis/stats.py`):
 * per case with at least 3 trials: geometric-mean ratio with 90% t-CI, and one-sided t-tests for
   H_reg (branch slower), H_imp (branch faster) and H_equiv (|change| < δ, TOST). The p-values are
   Benjamini-Hochberg adjusted (FDR 5%) across all cases of the same comparability class.
+  * **equivalent**: TOST q < 0.05 and the 90% CI inside ±δ; this is checked first, so a precise but tiny
+    significant difference counts as equivalent, not as a possible regression
   * **regression** / **improvement**: q < 0.05 and the 90% CI entirely beyond ±δ
   * **possible regression / improvement**: q < 0.05, but the CI reaches inside ±δ
-  * **equivalent**: TOST q < 0.05
+  * **equivalent**: otherwise, if TOST q < 0.05
   * **inconclusive**: otherwise
   * **insufficient trials**: fewer than 3 trials; excluded from aggregates, models and plots
 * only *comparable* cases (identical iteration counts and results) are compared; mismatches get their own
   section.
 * per dimension (sym/asym x calc, method, topology, n_nodes, batch, load_scale; init separate from
-  calculation): geometric mean over cases with a CI across cases, plus verdict counts. An OLS effects model
+  calculation): the same H_reg / H_imp / H_equiv tests and verdict with cases as units (BH across the rows),
+  geometric mean over cases with a CI across cases, plus per-case verdict counts. An OLS effects model
   with HC1-robust errors per symmetry shows which dimension drives a difference while holding the others fixed.
 * scaling: per configuration, a cluster-robust regression of trial log-ratios on log10(n) and log10(scenarios)
   (does the difference grow with size?), plus an indicative NNLS cost model
   (`t = a + b·n + c·n·s`, with `n^1.5` terms for heavy meshes) without uncertainty.
-* noise: for reps of at least 20 ms, the scheduled fraction = cycles / (wall x TSC rate) estimates how much of
+* noise: for trials whose median rep (both variants pooled) takes at least 20 ms, the scheduled fraction = cycles / (wall x TSC rate) estimates how much of
   the rep the process actually ran; reps below 0.9 are dropped (`--keep-noisy` keeps them). Shorter reps are
   not screened: the per-trial median and the paired design have to absorb their noise. This screen does not
   catch contention from the SMT sibling or frequency changes.

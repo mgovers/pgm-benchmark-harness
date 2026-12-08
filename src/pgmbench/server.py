@@ -41,6 +41,8 @@ class StartRequest(BaseModel):
                                 "default: the plan's stop_at, if any")
     passes: int | None = Field(None, description="override the plan's number of passes (0 = until stopped)")
     allow_rebuilt: bool = Field(False, description="resume even though the wheels changed (not apples-to-apples!)")
+    aa: bool | None = Field(None, description="A/A control campaign: run the main build in both slots "
+                            "(new campaigns only; default: the plan's aa)")
 
 
 class StopRequest(BaseModel):
@@ -82,9 +84,10 @@ def start(req: StartRequest = Body(openapi_examples={
     "smoke (quick, small grids)": {"value": {"campaign": "smoke-1", "plan": "smoke", "stop_at": None}},
     "overnight": {"value": {"campaign": "overnight-1", "plan": "overnight", "stop_at": "07:30", "passes": 0}},
     "resume overnight next evening": {"value": {"campaign": "overnight-1", "stop_at": "07:30"}},
+    "A/A control (main vs main)": {"value": {"campaign": "smoke-aa-1", "plan": "smoke", "aa": True}},
 })) -> dict:
     try:
-        return runner.start(req.campaign, req.plan, req.stop_at, req.passes, req.allow_rebuilt)
+        return runner.start(req.campaign, req.plan, req.stop_at, req.passes, req.allow_rebuilt, req.aa)
     except (RuntimeError, ValueError, FileNotFoundError) as e:
         raise HTTPException(409, str(e)) from e
 
@@ -147,13 +150,14 @@ def _exit_watch():
 
 
 def serve(host: str, port: int, start: str | None = None, plan: str | None = None, stop_at: str | None = None,
+          aa: bool | None = None,
           exit_when_done: bool = False) -> None:
     base = f"http://{host}:{port}"
     print(f"\n  progress page : {base}/\n  API (Swagger) : {base}/docs\n  status JSON   : {base}/status\n", flush=True)
     if start:
         try:
-            st = runner.start(start, plan, stop_at)
-            print(f"  started campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
+            st = runner.start(start, plan, stop_at, aa=aa)
+            print(f"  started {'A/A control ' if st.get('aa') or aa else ''}campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
                   "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n", flush=True)
         except (RuntimeError, ValueError, FileNotFoundError) as e:
             print(f"  could not start: {e}\n", flush=True)

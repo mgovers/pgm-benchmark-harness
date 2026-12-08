@@ -74,7 +74,10 @@ def screen_noise(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
     reps["noisy"] = False
     wall = reps["t_wall"] if "t_wall" in reps else reps["t"]  # core reps: screen on their wall time
     if "cycles" in reps and reps["cycles"].notna().any():
-        long = (wall >= s.noise_min_rep_s) & reps["cycles"].notna()
+        # eligibility is decided per trial from the pooled median wall time of both variants: a per-rep
+        # threshold would screen only the slower variant of a case near the threshold and bias the ratio
+        trial_wall = wall.groupby(reps["trial_id"]).transform("median")
+        long = (trial_wall >= s.noise_min_rep_s) & reps["cycles"].notna() & (wall > 0)
         if long.sum() >= 10:
             tsc_hz = float(np.median(reps.loc[long, "cycles"] / wall[long]))
             reps.loc[long, "sched_frac"] = reps.loc[long, "cycles"] / (wall[long] * tsc_hz)
@@ -145,6 +148,9 @@ def verdict(row, s: Settings) -> str:
     if pd.isna(row.get("q_regression")):
         return "insufficient trials"
     lo, hi = np.log(row["ci90_lo"]), np.log(row["ci90_hi"])
+    # a precise, tiny but significant difference is still practically equivalent: the CI decides first
+    if row["q_equivalence"] < s.alpha and -d < lo and hi < d:
+        return "equivalent"
     if row["q_regression"] < s.alpha:
         return "regression" if lo > d else "possible regression"
     if row["q_improvement"] < s.alpha:
@@ -231,9 +237,22 @@ def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:
             counts = g["verdict"].value_counts().to_dict()
             rows.append({"dimension": " x ".join(keys[1:]) or "sym", "value": " / ".join(map(str, vals[1:])),
                          "part": vals[0], "cases": len(g),
-                         **{k: v for k, v in res.items() if k in ("ratio", "ci90_lo", "ci90_hi", "sd_pct")},
+                         **{k: v for k, v in res.items() if k in ("ratio", "ci90_lo", "ci90_hi", "sd_pct",
+                                                                   "p_regression", "p_improvement",
+                                                                   "p_equivalence")},
                          **{f"#{v}": counts.get(v, 0) for v in VERDICT_ORDER}})
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    # Per-dimension decision: one-sided tests over the cases of the row (population = the measured cases of
+    # this design), BH across all rows. Rows overlap (each case appears once per dimension), so the BH
+    # adjustment is approximate (positively dependent tests, for which BH remains valid).
+    for p, q in (("p_regression", "q_regression"), ("p_improvement", "q_improvement"),
+                 ("p_equivalence", "q_equivalence")):
+        out[q] = bh(out[p].to_numpy()) if p in out else np.nan
+    out["verdict"] = out.apply(lambda r: verdict(r, s) if r["cases"] >= MIN_TRIALS else "insufficient cases",
+                               axis=1)
+    lead = ["dimension", "value", "part", "cases", "verdict", "ratio", "ci90_lo", "ci90_hi", "q_regression",
+            "q_improvement", "q_equivalence", "sd_pct"]
+    return out[lead + [c for c in out.columns if c.startswith("#")]]
 
 
 def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
@@ -264,9 +283,10 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
         xtx_inv = np.linalg.pinv(X.T @ X)
         cov = xtx_inv @ (X.T * e**2) @ X @ xtx_inv * n / max(n - k, 1)  # HC1
         bse = np.sqrt(np.clip(np.diag(cov), 0, None))
+        tcrit = stats.t.ppf(0.975, max(n - k, 1))
         ref = f"{sorted(cm.unique())[0]} / {sorted(g['topology'].unique())[0]}"
         for name, b, se in zip(cols, beta, bse):
             out.append({"subset": "sym" if sym else "asym", "term": name, "effect_pct": 100 * (np.exp(b) - 1),
-                        "ci95_lo_pct": 100 * (np.exp(b - 1.96 * se) - 1),
-                        "ci95_hi_pct": 100 * (np.exp(b + 1.96 * se) - 1), "cases": n, "reference": ref})
+                        "ci95_lo_pct": 100 * (np.exp(b - tcrit * se) - 1),
+                        "ci95_hi_pct": 100 * (np.exp(b + tcrit * se) - 1), "cases": n, "reference": ref})
     return pd.DataFrame(out)

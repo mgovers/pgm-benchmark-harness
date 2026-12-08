@@ -68,14 +68,17 @@ CREATE VIEW IF NOT EXISTS v_core_measurements AS
     WHERE t.status = 'complete';
 -- comparability on iteration counts (batch max + per checked scenario). The analysis additionally compares
 -- result values (validation.summary) within a tolerance.
-CREATE VIEW IF NOT EXISTS v_comparable AS
+DROP VIEW IF EXISTS v_comparable;
+CREATE VIEW v_comparable AS
     SELECT a.case_id,
            CASE WHEN a.error IS NOT NULL OR b.error IS NOT NULL THEN 'error'
+                WHEN c.iterative AND (a.max_iter IS NULL OR b.max_iter IS NULL) THEN 'iter_unknown'
                 WHEN a.max_iter IS NOT b.max_iter THEN 'iter_mismatch'
                 WHEN a.sample_iters IS NOT b.sample_iters THEN 'iter_mismatch'
                 ELSE 'comparable' END AS comparability,
            a.max_iter AS main_max_iter, b.max_iter AS branch_max_iter
-    FROM validation a JOIN validation b ON a.case_id = b.case_id AND a.variant = 'main' AND b.variant = 'branch';
+    FROM validation a JOIN validation b ON a.case_id = b.case_id AND a.variant = 'main' AND b.variant = 'branch'
+         JOIN cases c ON c.case_id = a.case_id;
 """
 
 
@@ -86,9 +89,13 @@ def now() -> str:
 class Store:
     """Used by exactly one thread at a time (the runner thread, or the request thread before it starts)."""
 
-    def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: Path, read_only: bool = False):
         self.path = path
+        if read_only:  # no schema/WAL pragmas, no write locks: safe next to a running campaign
+            self.db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self.db.execute("PRAGMA busy_timeout=5000")
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -138,6 +145,12 @@ class Store:
     def validated(self) -> set[str]:
         return {r[0] for r in self.db.execute(
             "SELECT case_id FROM validation GROUP BY case_id HAVING COUNT(*) >= 2")}
+
+    def crash_counts(self) -> dict[str, int]:
+        """Worker crashes per case over all sessions (error trials recorded by the runner's crash handler)."""
+        return {r[0]: r[1] for r in self.db.execute(
+            "SELECT case_id, COUNT(*) FROM trials WHERE status='error' AND (note LIKE 'WorkerDied:%' OR "
+            "note LIKE 'WorkerError:%' OR note LIKE 'OSError:%') GROUP BY case_id")}
 
     def first_fingerprint(self, case_id: str) -> str | None:
         row = self.db.execute("SELECT fingerprint FROM trials WHERE case_id=? AND fingerprint IS NOT NULL "

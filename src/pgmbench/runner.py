@@ -26,13 +26,14 @@ import random
 import statistics
 import subprocess
 import threading
+import zlib
 import time
 from pathlib import Path
 
 import psutil
 
 from pgmbench import paths, sysinfo
-from pgmbench.build import load_build_infos
+from pgmbench.build import AA_ENV, ensure_aa_env, load_build_infos
 from pgmbench.plan import Plan, dominates, expand, load_plan, pass_order, plan_from_raw
 from pgmbench.store import SCHEMA_VERSION, Store, now
 
@@ -68,11 +69,12 @@ def _worker_env() -> dict:
 
 
 class Worker:
-    def __init__(self, variant: str, bench_cpu: int | None):
-        self.variant = variant
+    def __init__(self, variant: str, bench_cpu: int | None, env: str | None = None):
+        self.variant = variant  # measurement slot (main / branch)
+        self.env = env or variant  # build whose venv runs in this slot (A/A: main in both)
         self.bench_cpu = bench_cpu
         self.proc = subprocess.Popen(
-            [str(paths.env_python(variant)), "-u", "-I", str(paths.WORKER_MAIN)],
+            [str(paths.env_python(self.env)), "-u", "-I", str(paths.WORKER_MAIN)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
             cwd=str(paths.ROOT), env=_worker_env(),
         )
@@ -97,7 +99,7 @@ class Worker:
 
     def hello(self) -> dict:
         h = self.call({"cmd": "hello"}, timeout=120)
-        expected = (paths.ENVS / self.variant).resolve()
+        expected = (paths.ENVS / self.env).resolve()
         if expected not in Path(h["pgm_file"]).resolve().parents:
             raise WorkerError(f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, "
                               f"not from {expected}")
@@ -148,6 +150,7 @@ class Runner:
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.start_lock = threading.Lock()
         self.thread: threading.Thread | None = None
         self.stop_mode: str | None = None  # None | graceful | immediate
         self.workers: dict[str, Worker] = {}
@@ -170,10 +173,14 @@ class Runner:
         return self.thread is not None and self.thread.is_alive()
 
     def start(self, campaign: str, plan_name: str | None, stop_at: str | None, passes: int | None = None,
-              allow_rebuilt: bool = False) -> dict:
+              allow_rebuilt: bool = False, aa: bool | None = None) -> dict:
+        with self.start_lock:  # two quick /start calls must not start two runner threads
+            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa)
+
+    def _start(self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa) -> dict:
         if self.running():
             raise RuntimeError("a campaign is already running; stop it first")
-        store, plan, cases = self._open_campaign(campaign, plan_name, allow_rebuilt)  # errors -> caller
+        store, plan, cases = self._open_campaign(campaign, plan_name, allow_rebuilt, aa)  # errors -> caller
         try:  # explicit stop_at wins; otherwise the plan's pre-configured one (if any)
             stop_dt = sysinfo.parse_stop_at(stop_at or plan.stop_at)
         except ValueError:
@@ -201,21 +208,38 @@ class Runner:
         return self.status()
 
     # ------------------------------------------------------------------ campaign setup
-    def _open_campaign(self, campaign: str, plan_name: str | None,
-                       allow_rebuilt: bool) -> tuple[Store, Plan, list[dict]]:
+    def _open_campaign(self, campaign: str, plan_name: str | None, allow_rebuilt: bool,
+                       aa: bool | None = None) -> tuple[Store, Plan, list[dict]]:
         db_path = paths.RESULTS / campaign / "results.sqlite"
         if not db_path.exists():  # validate before creating anything on disk
             if not plan_name:
                 raise ValueError(f"campaign {campaign!r} does not exist: a plan is required to create it")
-            load_plan(plan_name)
-        builds = load_build_infos(list(VARIANTS))
-        build_key = {v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]} for v, b in builds.items()}
+            new_plan = load_plan(plan_name)
+            if aa is not None:  # --aa / "aa": true overrides the plan file, frozen into the campaign
+                new_plan.aa = aa
+                new_plan.raw.setdefault("plan", {})["aa"] = aa
+            slot_envs = new_plan.slot_envs
+            if new_plan.aa:
+                ensure_aa_env()
+        else:
+            peek = Store(db_path, read_only=True)
+            try:
+                stored = peek.get_meta("plan")
+            finally:
+                peek.close()
+            slot_envs = plan_from_raw(stored).slot_envs if stored else Plan(name="?").slot_envs
+            if slot_envs["branch"] == AA_ENV:
+                ensure_aa_env()
+        builds = {slot: info | {"env": env} for slot, (env, info) in
+                  zip(VARIANTS, ((e, load_build_infos([e])[e]) for e in (slot_envs[v] for v in VARIANTS)))}
+        build_key = {v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]}  # env follows from the frozen plan
+                     for v, b in builds.items()}
         harness = harness_fingerprint()
         store = Store(db_path)
         try:
             stored_plan = store.get_meta("plan")
             if stored_plan is None:
-                plan = load_plan(plan_name)
+                plan = new_plan
                 cases = expand(plan)
                 store.set_meta("plan", plan.raw)
                 store.set_meta("builds", builds)
@@ -228,6 +252,9 @@ class Runner:
                 plan = plan_from_raw(stored_plan)
                 if plan_name and plan_name != plan.name:
                     raise ValueError(f"campaign {campaign!r} uses plan {plan.name!r}, not {plan_name!r}")
+                if aa is not None and aa != plan.aa:
+                    raise ValueError(f"campaign {campaign!r} is {'an' if plan.aa else 'not an'} A/A campaign; "
+                                     "aa cannot change on resume")
                 problems = []
                 if store.get_meta("build_key") != build_key:
                     problems.append(f"wheels differ: {store.get_meta('build_key')} != {build_key}")
@@ -262,14 +289,14 @@ class Runner:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _spawn(self, bench_cpu, attempts: int = 3) -> dict:
+    def _spawn(self, bench_cpu, slot_envs: dict[str, str], attempts: int = 3) -> dict:
         last: Exception | None = None
         for _ in range(attempts):
             for w in self.workers.values():
                 w.kill()
             self.workers = {}
             try:
-                self.workers = {v: Worker(v, bench_cpu) for v in VARIANTS}
+                self.workers = {v: Worker(v, bench_cpu, slot_envs[v]) for v in VARIANTS}
                 hello = {v: w.hello() for v, w in self.workers.items()}
                 if hello["main"]["numpy_version"] != hello["branch"]["numpy_version"]:
                     raise RuntimeError(f"numpy differs between variant envs: {hello}")
@@ -304,10 +331,10 @@ class Runner:
         session = store.start_session(stop_dt.isoformat() if stop_dt else None, host, bench_cpu)
         reason = "error"
         try:
-            hello = self._spawn(bench_cpu)
+            hello = self._spawn(bench_cpu, plan.slot_envs)
             if {v: h["worker_files"] for v, h in hello.items()} != {v: harness_fingerprint() for v in VARIANTS}:
                 raise RuntimeError("worker code changed while starting")
-            self._set(state="running", campaign=campaign, plan=plan.name, session=session, bench_cpu=bench_cpu,
+            self._set(state="running", campaign=campaign, plan=plan.name, aa=plan.aa, session=session, bench_cpu=bench_cpu,
                       n_cases=len(cases), passes=plan.passes if plan.passes > 0 else "unlimited",
                       workers={v: {"pid": h["pid"], **h["placement"]} for v, h in hello.items()},
                       started_at=now(), **store.counts())
@@ -323,7 +350,7 @@ class Runner:
     def _loop(self, store, plan, cases, session, bench_cpu, stop_dt) -> str:
         pass_idx = 0
         done = store.done_keys()
-        crashes: dict[str, int] = {}
+        crashes: dict[str, int] = store.crash_counts()  # persisted: survives resume
         while plan.unlimited or pass_idx < plan.passes:
             order = pass_order(plan, cases, pass_idx)
             todo = [c for c in order if (c["id"], pass_idx) not in done]
@@ -355,7 +382,7 @@ class Runner:
                         store.prune(case["id"], f"timeout: {e}"[:300])
                     elif crashes[case["id"]] >= 2:
                         store.prune(case["id"], f"crash: {e}"[:300])
-                    self._spawn(bench_cpu)
+                    self._spawn(bench_cpu, plan.slot_envs)
                 self._set(**store.counts())
                 if plan.cooldown_s:
                     time.sleep(plan.cooldown_s)
@@ -423,8 +450,9 @@ class Runner:
                 store.save_validation(case["id"], v, val)
                 self._check_cancel()
 
-        rng = random.Random(f"{plan.seed}-{case['id']}-{pass_idx}")
-        first = rng.choice(VARIANTS)
+        # balanced order: the first variant alternates between passes of a case (start seeded by the case),
+        # so a first-mover / warm-cache effect cancels over pairs of trials instead of by chance
+        first = VARIANTS[(zlib.crc32(f"{plan.seed}-{case['id']}".encode()) + pass_idx) % 2]
         second = VARIANTS[1] if first == VARIANTS[0] else VARIANTS[0]
         trial["first_variant"] = first
 
@@ -478,8 +506,12 @@ def list_campaigns() -> list[dict]:
     for d in sorted(paths.RESULTS.iterdir()):
         db = d / "results.sqlite"
         if db.exists():
-            s = Store(db)
-            out.append({"campaign": d.name, "plan": (s.get_meta("plan") or {}).get("plan", {}).get("name"),
-                        "created_at": s.get_meta("created_at"), **s.counts()})
-            s.close()
+            s = Store(db, read_only=True)  # never write to (or lock) a live campaign from a request thread
+            try:
+                plan = s.get_meta("plan") or {}
+                out.append({"campaign": d.name, "plan": plan.get("plan", {}).get("name"),
+                            "aa": bool(plan.get("plan", {}).get("aa", False)),
+                            "created_at": s.get_meta("created_at"), **s.counts()})
+            finally:
+                s.close()
     return out

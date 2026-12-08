@@ -64,7 +64,7 @@ def fig_coverage(camp: Campaign) -> go.Figure:
         if isinstance(r["pruned"], str) and not r["pruned"].startswith("too_slow:"):
             return "skip"
         s = str(r["trials"]) if r["trials"] else ""
-        if r["comp"] in ("iter_mismatch", "result_mismatch"):
+        if r["comp"] in ("iter_mismatch", "result_mismatch", "iter_unknown"):
             s += "M"
         if r["errors"] or r["comp"] == "error":
             s += "E"
@@ -113,9 +113,11 @@ def fig_verdicts(ct: pd.DataFrame) -> go.Figure:
     not_comp = c["comparability"] != "comparable"
     c.loc[not_comp, "verdict"] = c.loc[not_comp, "comparability"].map(
         {"iter_mismatch": "mismatch (separate)", "result_mismatch": "mismatch (separate)", "error": "error",
-         "unvalidated": "unvalidated"})
-    order = stats.VERDICT_ORDER + ["insufficient trials", "mismatch (separate)", "error", "unvalidated"]
-    colors = stats.VERDICT_COLOR | {"mismatch (separate)": "#8e44ad", "unvalidated": "#eeeeee"}
+         "unvalidated": "unvalidated", "iter_unknown": "iterations unknown"})
+    order = stats.VERDICT_ORDER + ["insufficient trials", "mismatch (separate)", "iterations unknown", "error",
+                                   "unvalidated"]
+    colors = stats.VERDICT_COLOR | {"mismatch (separate)": "#8e44ad", "unvalidated": "#eeeeee",
+                                    "iterations unknown": "#5d6d7e"}
     cnt = c.groupby(["group", "verdict"]).size().unstack(fill_value=0)
     fig = go.Figure()
     for v in order:
@@ -265,6 +267,28 @@ def fig_noise(tr: pd.DataFrame, reps: pd.DataFrame, ct: pd.DataFrame, s: stats.S
     return fig
 
 
+def aa_summary(ct: pd.DataFrame, s: stats.Settings) -> pd.DataFrame:
+    """A/A control: every significant verdict is a false discovery. Also reports the resolution: the 90% CI
+    half-width per case, i.e. roughly the smallest effect the same design can resolve."""
+    u = stats.usable(ct)
+    if u.empty:
+        return pd.DataFrame()
+    u = u.assign(group=np.where(u["symmetric"], "sym", "asym") + " "
+                 + np.where(u["batch"] == "init", "init", u["calc"]),
+                 half=100 * (np.log(u["ci90_hi"]) - np.log(u["ci90_lo"])) / 2)
+    sig = u["verdict"].isin(["regression", "possible regression", "improvement", "possible improvement"])
+    rows = []
+    for g, d in [("all", u)] + list(u.groupby("group")):
+        m = sig.loc[d.index]
+        rows.append({"group": g, "cases": len(d), "false_discoveries": int(m.sum()),
+                     "false_disc_pct": 100 * m.mean(),
+                     "equivalent_pct": 100 * (d["verdict"] == "equivalent").mean(),
+                     "abs_pct_median": float(np.median(np.abs(PCT(d["ratio"])))),
+                     "ci90_halfwidth_pct_median": float(d["half"].median()),
+                     "ci90_halfwidth_pct_p90": float(d["half"].quantile(0.9))})
+    return pd.DataFrame(rows)
+
+
 # ------------------------------------------------------------------ report
 CSS = """body{font:14px system-ui,sans-serif;margin:1.5em auto;max-width:1500px;padding:0 1em;color:#222}
 h1{margin-bottom:0}h2{border-bottom:2px solid #ddd;padding-bottom:4px;margin-top:2em}
@@ -294,6 +318,12 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                  f"<b>{html.escape(str(camp.meta.get('plan', {}).get('plan', {}).get('name')))}</b> &middot; {btxt}"
                  f"<br>metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; margin ±{100 * s.margin:g}% &middot; "
                  f"FDR {100 * s.alpha:g}% (BH) &middot; noisy reps {'dropped' if s.drop_noisy else 'kept'}</p>")
+    is_aa = bool(camp.meta.get("plan", {}).get("plan", {}).get("aa", False))
+    if is_aa:
+        parts.append("<p class=warn><b>A/A control campaign</b>: both slots ran the <b>main</b> build (separate "
+                     "processes; the second slot uses envs/main-aa, a byte-identical file copy). There is no true difference: every regression / improvement verdict "
+                     "below is a false discovery, and the CI widths show the resolution of this setup. 'branch' "
+                     "means the second slot.</p>")
     if camp.meta.get("harness") is None:
         parts.append("<p class=warn>This campaign was recorded by an older harness version (no worker code "
                      "fingerprint). Its SE inputs had a wrong source-sensor sign and its light topology differed.</p>")
@@ -309,9 +339,12 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     log-ratio ln(branch/main) of the medians of its interleaved reps. Over the trials of a case, one-sided t-tests
     give p-values for <b>H_reg</b> (branch slower), <b>H_imp</b> (branch faster) and <b>H_equiv</b> (|change| &lt; δ,
     TOST). These are Benjamini-Hochberg adjusted across all trial-level cases of the same comparability class
-    (false discovery rate {100 * s.alpha:g}%). Verdicts: <b>regression</b> / <b>improvement</b> (significant and the
-    90% CI beyond ±δ) &middot; <b>possible regression / improvement</b> (significant, CI reaches inside ±δ) &middot;
-    <b>equivalent</b> (significant TOST) &middot; <b>inconclusive</b>. Cases with fewer than {stats.MIN_TRIALS}
+    (false discovery rate {100 * s.alpha:g}% per hypothesis family). Verdicts, in this order:
+    <b>equivalent</b> (significant TOST and the 90% CI inside ±δ, even if a tiny difference is also significant)
+    &middot; <b>regression</b> / <b>improvement</b> (significant and the 90% CI beyond ±δ) &middot; <b>possible
+    regression / improvement</b> (significant, CI reaches inside ±δ) &middot; <b>equivalent</b> (significant TOST)
+    &middot; <b>inconclusive</b>. The same decision is made per dimension row, with cases as units and BH across
+    the rows. Cases with fewer than {stats.MIN_TRIALS}
     trials get <b>insufficient trials</b> and are excluded from aggregates, models and plots. Only cases with identical
     iteration counts (batch max and every checked scenario) and identical results (relative difference of mean u_pu
     ≤ 1e-6) in both builds are <i>comparable</i>; mismatches are listed separately.</p>""")
@@ -324,10 +357,23 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     if not ct.empty:
         parts.append("<h2>Verdicts</h2>")
         parts.append(_fig_html(fig_verdicts(ct), first))
+        if is_aa:
+            aa = aa_summary(ct, s)
+            parts.append("<h3>A/A false discoveries and resolution</h3><p class=small>With BH at "
+                         f"FDR {100 * s.alpha:g}% per family (regression, improvement) and no true effect, the "
+                         f"expected share of significant cases is at most about {200 * s.alpha:g}% (typically far "
+                         "less). A clearly higher share means the "
+                         "noise model is wrong (e.g. the slots are not exchangeable). The CI half-width is about the "
+                         "smallest effect the same design resolves per case; effects in a real A/B run below "
+                         "it are not resolvable.</p>")
+            parts.append(_table(aa, "{:.3g}"))
+            aa.to_csv(out_dir / "aa_summary.csv", index=False)
         dims = stats.dimension_table(ct, s)
-        parts.append("<h3>Aggregates per dimension</h3><p class=small>Cases as units (comparable, ≥ "
-                     f"{stats.MIN_TRIALS} trials); geometric mean ratio with 90% CI across cases. A mean close to 1 "
-                     "can hide opposite effects in sub-groups: read the verdict counts alongside.</p>")
+        parts.append("<h3>H_reg / H_imp / H_equiv per dimension</h3><p class=small>Cases as units "
+                     f"(comparable, ≥ {stats.MIN_TRIALS} trials): geometric mean ratio with 90% CI across cases, "
+                     "one-sided tests, BH across the rows, verdict as for cases. The population is the set of "
+                     "measured cases of this design, not all possible grids. A mean close to 1 can hide opposite "
+                     "effects in sub-groups: read the per-case verdict counts (#...) alongside.</p>")
         parts.append(_table(dims))
 
         if len(usable):

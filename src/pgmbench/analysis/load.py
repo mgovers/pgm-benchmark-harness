@@ -61,18 +61,21 @@ def _comparability(validation: pd.DataFrame, view: pd.DataFrame) -> pd.DataFrame
     if len(validation) == 0:
         return comp
     summ = {(r.case_id, r.variant): json.loads(r.summary) if r.summary else {} for r in validation.itertuples()}
-    rel, checked = {}, {}
+    rel, checked, has_results = {}, {}, {}
     for cid in comp.index:
         a, b = summ.get((cid, "main"), {}), summ.get((cid, "branch"), {})
         va = [a.get("u_pu_mean")] + list(a.get("sample_u_pu_mean") or [])
         vb = [b.get("u_pu_mean")] + list(b.get("sample_u_pu_mean") or [])
         diffs = [abs(x - y) / max(abs(x), 1e-12) for x, y in zip(va, vb) if x is not None and y is not None]
         rel[cid] = max(diffs) if diffs else np.nan
+        has_results[cid] = bool(a) or bool(b)  # init-only cases produce no results
         checked[cid] = "all" if a.get("all_scenarios_checked") else ("n/a" if "sample_u_pu_mean" not in a
                                                                      else "sampled")
     comp["result_max_rel_diff"] = pd.Series(rel)
     comp["iter_check"] = pd.Series(checked)
-    bad = (comp["comparability"] == "comparable") & (comp["result_max_rel_diff"] > RESULT_TOL)
+    # NaN (a result missing or not finite in one build) is not evidence of equality; init-only cases have none
+    bad = ((comp["comparability"] == "comparable") & pd.Series(has_results).reindex(comp.index, fill_value=False)
+           & ~(comp["result_max_rel_diff"] <= RESULT_TOL))
     comp.loc[bad, "comparability"] = "result_mismatch"
     return comp
 
