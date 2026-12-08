@@ -127,11 +127,14 @@ class Runner:
         if self.running():
             raise RuntimeError("a campaign is already running; stop it first")
         stop_dt = sysinfo.parse_stop_at(stop_at)
+        store, plan = self._open_campaign(campaign, plan_name, allow_rebuilt)  # validation errors -> caller
+        if passes is not None:
+            plan.passes = passes
         self.stop_mode = None
         self._status = {"state": "starting", "campaign": campaign,
                         "stop_at": stop_dt.isoformat(timespec="minutes") if stop_dt else None}
         self.thread = threading.Thread(target=self._run_safe, name="runner", daemon=True,
-                                       args=(campaign, plan_name, stop_dt, passes, allow_rebuilt))
+                                       args=(campaign, store, plan, stop_dt))
         self.thread.start()
         return self.status()
 
@@ -147,8 +150,13 @@ class Runner:
 
     # ------------------------------------------------------------------ campaign setup
     def _open_campaign(self, campaign: str, plan_name: str | None, allow_rebuilt: bool) -> tuple[Store, Plan]:
-        store = Store(paths.RESULTS / campaign / "results.sqlite")
+        db_path = paths.RESULTS / campaign / "results.sqlite"
+        if not db_path.exists():  # validate before creating anything on disk
+            if not plan_name:
+                raise ValueError(f"campaign {campaign!r} does not exist: a plan is required to create it")
+            load_plan(plan_name)
         builds = load_build_infos(list(VARIANTS))
+        store = Store(db_path)
         build_key = {v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]} for v, b in builds.items()}
         stored_plan = store.get_meta("plan")
         if stored_plan is None:
@@ -161,19 +169,21 @@ class Runner:
             store.set_meta("created_at", now())
         else:
             plan = plan_from_raw(stored_plan)
-            if plan_name and plan_name != plan.name:
-                raise ValueError(f"campaign {campaign!r} uses plan {plan.name!r}, not {plan_name!r}")
             old = store.get_meta("build_key")
+            if plan_name and plan_name != plan.name:
+                store.close()
+                raise ValueError(f"campaign {campaign!r} uses plan {plan.name!r}, not {plan_name!r}")
             if old != build_key and not allow_rebuilt:
+                store.close()
                 raise ValueError(f"campaign {campaign!r} was measured with different builds {old} != {build_key}; "
                                  "start a new campaign (or pass allow_rebuilt=true if you know what you are doing)")
         store.upsert_cases(expand(plan))
         return store, plan
 
     # ------------------------------------------------------------------ main loop
-    def _run_safe(self, campaign, plan_name, stop_dt, passes, allow_rebuilt):
+    def _run_safe(self, campaign, store, plan, stop_dt):
         try:
-            self._run(campaign, plan_name, stop_dt, passes, allow_rebuilt)
+            self._run(campaign, store, plan, stop_dt)
         except Exception as e:  # noqa: BLE001
             import traceback
 
@@ -199,10 +209,7 @@ class Runner:
             return "stop time reached"
         return None
 
-    def _run(self, campaign, plan_name, stop_dt, passes, allow_rebuilt):
-        store, plan = self._open_campaign(campaign, plan_name, allow_rebuilt)
-        if passes is not None:
-            plan.passes = passes
+    def _run(self, campaign, store: Store, plan: Plan, stop_dt):
         bench_cpu, others = sysinfo.pick_benchmark_cpu()
         sysinfo.place_controller(others)
         host = sysinfo.host_info()

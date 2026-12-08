@@ -1,0 +1,22 @@
+# Mid-size probe (~minutes): exercises pruning, stop/resume and the cost model at n = 1000 / 10000.
+[plan]
+name = "probe"
+reps = 3
+warmup = 1
+passes = 2
+cooldown_s = 0.1
+max_rep_seconds = 2
+cost_budget = 5e7
+
+[dims]
+calc = ["pf", "se"]
+symmetric = [true, false]
+topology = ["radial", "heavy"]
+n_nodes = [1000, 10000]
+batch = ["single", 10, 100]
+threading = [-1]
+output = ["node"]
+
+[methods]
+pf = ["newton_raphson", "linear"]
+se = ["iterative_linear"]

@@ -92,7 +92,7 @@ def plan_from_raw(raw: dict) -> Plan:
 
 def mesh_factor(topology: str, n_nodes: int) -> float:
     if topology == "heavy":
-        return 1.0 + math.sqrt(n_nodes) / 10.0  # fill-in of a lattice grows super-linearly
+        return 1.0 + math.sqrt(n_nodes) / 2.0  # fill-in of a lattice grows super-linearly (calibrated at n=1000)
     if topology == "light":
         return 1.3
     return 1.0
@@ -101,13 +101,18 @@ def mesh_factor(topology: str, n_nodes: int) -> float:
 METHOD_FACTOR = {"newton_raphson": 4.0, "iterative_current": 3.0, "linear": 1.0, "linear_current": 1.0,
                  "iterative_linear": 4.0, "iec60909": 1.0, "-": 0.5}
 
+CALC_FACTOR = {"pf": 1.0, "se": 2.0, "sc": 0.5}
+# one cost unit is roughly 1 microsecond of single-thread calculation time on the dev machine (P-core)
+SECONDS_PER_UNIT = 1.0e-6
+
 
 def est_cost(case: dict) -> float:
     b = case["batch"]
     scen = 1 if b in ("init", "single") else max(int(b), 1)
     phase = 3.0 if not case["symmetric"] else 1.0
+    calc = CALC_FACTOR.get(case["calc"], 1.0)
     return case["n_nodes"] * scen * mesh_factor(case["topology"], case["n_nodes"]) * \
-        METHOD_FACTOR.get(case["method"], 2.0) * phase
+        METHOD_FACTOR.get(case["method"], 2.0) * phase * calc
 
 
 def case_id(c: dict) -> str:
@@ -169,4 +174,9 @@ def describe_plan(name: str) -> None:
         by[(c["calc"], c["method"], "sym" if c["symmetric"] else "asym")] += 1
     for k, v in sorted(by.items()):
         print(f"  {'.'.join(k):40s} {v}")
-    print(f"total estimated cost units: {sum(c['cost'] for c in cases):.3g}")
+    units = sum(c["cost"] for c in cases)
+    # per trial: (warmup + reps) x 2 variants, plus a one-off validation (~1 full + samples x single scenario)
+    per_pass = units * SECONDS_PER_UNIT * (plan.warmup + plan.reps) * 2
+    validation = units * SECONDS_PER_UNIT * 2 * 1.2
+    print(f"total estimated cost units: {units:.3g} -> ~{per_pass / 3600:.2f} h per pass "
+          f"(+ ~{validation / 3600:.2f} h one-off validation in pass 1), excluding Python/init overhead")
