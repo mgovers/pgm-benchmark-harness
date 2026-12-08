@@ -30,6 +30,14 @@ def main(argv: list[str] | None = None) -> None:
     p_plan = sub.add_parser("plan", help="print the cases a plan expands to (dry run)")
     p_plan.add_argument("plan")
 
+    p_rep = sub.add_parser("report", help="statistics + visual HTML report (safe to run while benchmarking)")
+    p_rep.add_argument("campaign", nargs="+", help="campaign name(s)")
+    p_rep.add_argument("--metric", choices=["wall", "cycles"], default="wall",
+                       help="wall time (default) or exact process CPU cycles")
+    p_rep.add_argument("--margin", type=float, default=0.02, help="equivalence margin (0.02 = +-2%%)")
+    p_rep.add_argument("--keep-noisy", action="store_true", help="do not drop reps flagged as noisy")
+    p_rep.add_argument("--watch", type=float, metavar="MIN", help="regenerate every MIN minutes until Ctrl+C")
+
     args = parser.parse_args(argv)
 
     if args.command == "build":
@@ -48,6 +56,11 @@ def main(argv: list[str] | None = None) -> None:
         from pgmbench.plan import describe_plan
 
         describe_plan(args.plan)
+    elif args.command == "report":
+        from pgmbench.analysis.cli import run_report
+
+        run_report(args.campaign, metric=args.metric, margin=args.margin, keep_noisy=args.keep_noisy,
+                   watch=args.watch)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,10 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "psutil>=6.0",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "scipy>=1.18.1",
+    "plotly>=7.2.0",
 ]
 
 [project.scripts]

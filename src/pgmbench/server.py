@@ -17,7 +17,7 @@ from typing import Literal
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from pgmbench import paths
@@ -57,13 +57,18 @@ def index() -> str:
     if s.get("pass_total"):
         pct = f"{100 * s.get('pass_done', 0) / s['pass_total']:.1f}% of pass {s.get('pass_idx', 0) + 1}"
     tb = f"<pre>{html.escape(s['traceback'])}</pre>" if s.get("traceback") else ""
+    camp = s.get("campaign")
+    report_link = ""
+    if camp and (paths.RESULTS / camp / "report.html").exists():
+        report_link = f' &middot; <a href="/report/{html.escape(camp)}">analysis report</a>'
+
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">
 <title>pgmbench: {html.escape(str(s.get('state')))}</title>
 <style>body{{font:14px system-ui;margin:2em;max-width:60em}}td{{padding:2px 10px;border-bottom:1px solid #ddd;
 vertical-align:top}}td:first-child{{color:#666}}</style></head><body>
 <h2>pgmbench: {html.escape(str(s.get('state')))} {html.escape(pct)}</h2>
 <p><a href="/docs">API (start / stop / resume)</a> &middot; <a href="/status">status JSON</a> &middot;
-<a href="/campaigns">campaigns</a> &middot; refreshes every 30 s</p>
+<a href="/campaigns">campaigns</a>{report_link} &middot; refreshes every 30 s</p>
 <table>{rows}</table>{tb}</body></html>"""
 
 
@@ -108,6 +113,14 @@ def plan_info(plan: str) -> dict:
     cases = expand(p)
     return {"plan": p.raw.get("plan"), "dims": p.dims, "n_cases": len(cases),
             "available": sorted(x.stem for x in paths.CONFIGS.glob("*.toml"))}
+
+
+@app.get("/report/{campaign}", summary="Latest analysis report (generate with `uv run pgmbench report <campaign>`)")
+def report(campaign: str, metric: Literal["wall", "cycles"] = "wall"):
+    f = (paths.RESULTS / campaign / ("report.html" if metric == "wall" else "report-cycles.html")).resolve()
+    if paths.RESULTS.resolve() not in f.parents or not f.exists():
+        raise HTTPException(404, f"no report for {campaign!r}; run: uv run pgmbench report {campaign} --watch 30")
+    return FileResponse(f, media_type="text/html")
 
 
 @app.post("/shutdown", summary="Stop immediately (if running) and exit the server")
