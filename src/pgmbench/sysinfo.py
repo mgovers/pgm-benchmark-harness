@@ -1,0 +1,110 @@
+"""Host introspection and process placement (Windows-first, degrades gracefully elsewhere)."""
+
+from __future__ import annotations
+
+import ctypes
+import datetime as dt
+import os
+import platform
+import struct
+import sys
+
+import psutil
+
+
+def cpu_sets() -> list[dict]:
+    """Logical processors with their physical core index and efficiency class (Windows only).
+
+    On hybrid Intel CPUs, P-cores have a higher EfficiencyClass than E-cores. Pinning both variants to
+    the same P-core removes the largest single source of run-to-run variance on such machines.
+    """
+    if sys.platform != "win32":
+        return [{"lp": i, "core": i, "eff": 0} for i in range(os.cpu_count() or 1)]
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    needed = ctypes.c_ulong(0)
+    k32.GetSystemCpuSetInformation(None, 0, ctypes.byref(needed), None, 0)
+    buf = ctypes.create_string_buffer(needed.value)
+    if not k32.GetSystemCpuSetInformation(buf, needed, ctypes.byref(needed), None, 0):
+        return [{"lp": i, "core": i, "eff": 0} for i in range(os.cpu_count() or 1)]
+    raw = buf.raw[: needed.value]
+    out, off = [], 0
+    while off < len(raw):
+        size, typ = struct.unpack_from("<II", raw, off)
+        if size == 0:
+            break
+        if typ == 0:  # CpuSetInformation
+            _id, group, lp, core, _llc, _numa, eff, _flags = struct.unpack_from("<IHBBBBBB", raw, off + 8)
+            if group == 0:
+                out.append({"lp": lp, "core": core, "eff": eff})
+        off += size
+    return out
+
+
+def pick_benchmark_cpu() -> tuple[int, list[int]]:
+    """Return (benchmark logical processor, all other logical processors).
+
+    Picks a performance core that is not physical core 0 (which takes most interrupts/DPCs), and the
+    first logical processor of it.
+    """
+    sets = cpu_sets()
+    if not sets:
+        return 0, []
+    best_eff = max(s["eff"] for s in sets)
+    p_cores = sorted({s["core"] for s in sets if s["eff"] == best_eff})
+    candidates = [c for c in p_cores if c != 0] or p_cores
+    core = candidates[len(candidates) // 2]  # a P-core in the middle of the range
+    lp = min(s["lp"] for s in sets if s["core"] == core)
+    siblings = {s["lp"] for s in sets if s["core"] == core}
+    others = sorted(s["lp"] for s in sets if s["lp"] not in siblings)
+    return lp, others
+
+
+def place_worker(pid: int, lp: int | None) -> None:
+    p = psutil.Process(pid)
+    if lp is not None:
+        p.cpu_affinity([lp])
+    if sys.platform == "win32":
+        p.nice(psutil.HIGH_PRIORITY_CLASS)
+
+
+def place_controller(others: list[int]) -> None:
+    """Keep the controller/REST server off the benchmark core and at lower priority."""
+    p = psutil.Process()
+    try:
+        if others:
+            p.cpu_affinity(others)
+        if sys.platform == "win32":
+            p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    except (psutil.Error, OSError):
+        pass
+
+
+def host_info() -> dict:
+    vm = psutil.virtual_memory()
+    sets = cpu_sets()
+    return {
+        "hostname": platform.node(),
+        "platform": platform.platform(),
+        "processor": platform.processor(),
+        "logical_cpus": psutil.cpu_count(),
+        "physical_cpus": psutil.cpu_count(logical=False),
+        "efficiency_classes": sorted({s["eff"] for s in sets}),
+        "memory_gb": round(vm.total / 2**30, 1),
+        "power_plugged": getattr(psutil.sensors_battery(), "power_plugged", None) if hasattr(psutil, "sensors_battery") else None,
+    }
+
+
+def parse_stop_at(value: str | None, now: dt.datetime | None = None) -> dt.datetime | None:
+    """'07:30' -> next occurrence of 07:30 local time; ISO datetimes are taken literally; '+8h'/'+90m' relative."""
+    if not value:
+        return None
+    now = now or dt.datetime.now()
+    value = value.strip()
+    if value.startswith("+"):
+        num, unit = float(value[1:-1]), value[-1].lower()
+        return now + dt.timedelta(hours=num) if unit == "h" else now + dt.timedelta(minutes=num)
+    if len(value) <= 5 and ":" in value:
+        h, m = (int(x) for x in value.split(":"))
+        t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        return t if t > now else t + dt.timedelta(days=1)
+    return dt.datetime.fromisoformat(value)

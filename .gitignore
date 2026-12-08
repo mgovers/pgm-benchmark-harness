@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+# build products and per-variant environments (reproducible via `pgmbench build`)
+builds/
+envs/
+# generated grid cache (deterministic, regenerated on demand)
+cache/
+# campaign databases (large, binary); export summaries instead
+results/

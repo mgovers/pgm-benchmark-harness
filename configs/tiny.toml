@@ -1,0 +1,23 @@
+# Development check: a handful of tiny cases, finishes in seconds.
+[plan]
+name = "tiny"
+reps = 3
+warmup = 1
+passes = 1
+cooldown_s = 0.0
+max_rep_seconds = 5
+cost_budget = 1e9
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true, false]
+topology = ["radial", "heavy"]
+n_nodes = [10]
+batch = ["init", "single", 10]
+threading = [-1]
+output = ["node"]
+
+[methods]
+pf = ["newton_raphson", "linear"]
+se = ["iterative_linear", "newton_raphson"]
+sc = ["iec60909"]

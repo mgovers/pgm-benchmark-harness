@@ -1,0 +1,160 @@
+"""SQLite result store, one database per campaign (``results/<campaign>/results.sqlite``).
+
+A *trial* = one case in one pass: both variants prepared, validated (once per case), warmed up and
+measured ``reps`` times each in interleaved ABBA order. A trial and its measurements are written in a
+single transaction when the trial completes, so a cancelled/killed trial leaves no partial rows and
+every row in ``measurements`` belongs to a fully completed trial.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cases (
+    case_id TEXT PRIMARY KEY, calc TEXT, method TEXT, symmetric INTEGER, topology TEXT, n_nodes INTEGER,
+    batch TEXT, threading INTEGER, iterative INTEGER, est_cost REAL, spec TEXT
+);
+CREATE TABLE IF NOT EXISTS trials (
+    trial_id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, pass_idx INTEGER NOT NULL,
+    session_id INTEGER, status TEXT NOT NULL,           -- complete | error
+    started_at TEXT, finished_at TEXT, first_variant TEXT, fingerprint TEXT, note TEXT,
+    UNIQUE(case_id, pass_idx)
+);
+CREATE TABLE IF NOT EXISTS measurements (
+    trial_id INTEGER NOT NULL, variant TEXT NOT NULL, rep INTEGER NOT NULL, seq INTEGER NOT NULL,
+    init_wall REAL, init_cpu REAL, calc_wall REAL, calc_cpu REAL,
+    sys_cpu_pct REAL,                                   -- system-wide CPU utilisation during the rep
+    error TEXT, started_at TEXT,
+    PRIMARY KEY (trial_id, variant, rep)
+);
+CREATE TABLE IF NOT EXISTS validation (
+    case_id TEXT NOT NULL, variant TEXT NOT NULL, max_iter INTEGER, sample_iters TEXT, phases TEXT,
+    summary TEXT, error TEXT, raw TEXT, created_at TEXT,
+    PRIMARY KEY (case_id, variant)
+);
+CREATE TABLE IF NOT EXISTS pruned (case_id TEXT PRIMARY KEY, reason TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT, ended_at TEXT, end_reason TEXT,
+    stop_at TEXT, host TEXT, bench_cpu INTEGER
+);
+CREATE VIEW IF NOT EXISTS v_measurements AS
+    SELECT m.*, t.case_id, t.pass_idx, t.session_id, c.calc, c.method, c.symmetric, c.topology, c.n_nodes,
+           c.batch, c.threading, c.iterative
+    FROM measurements m JOIN trials t USING (trial_id) JOIN cases c USING (case_id)
+    WHERE t.status = 'complete';
+-- comparability per case: identical iteration counts in both variants (batch max and sampled scenarios)
+CREATE VIEW IF NOT EXISTS v_comparable AS
+    SELECT a.case_id,
+           CASE WHEN a.error IS NOT NULL OR b.error IS NOT NULL THEN 'error'
+                WHEN a.max_iter IS NOT b.max_iter THEN 'iter_mismatch'
+                WHEN a.sample_iters IS NOT b.sample_iters THEN 'iter_mismatch'
+                ELSE 'comparable' END AS comparability,
+           a.max_iter AS main_max_iter, b.max_iter AS branch_max_iter
+    FROM validation a JOIN validation b ON a.case_id = b.case_id AND a.variant = 'main' AND b.variant = 'branch';
+"""
+
+
+def now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript(SCHEMA)
+
+    # ---- meta
+    def get_meta(self, key: str):
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_meta(self, key: str, value) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, json.dumps(value)))
+
+    # ---- cases
+    def upsert_cases(self, cases: list[dict]) -> None:
+        self.db.execute("BEGIN")
+        for c in cases:
+            self.db.execute(
+                "INSERT OR IGNORE INTO cases VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (c["id"], c["calc"], c["method"], int(c["symmetric"]), c["topology"], c["n_nodes"],
+                 str(c["batch"]), c["threading"], int(c["iterative"]), c["cost"], json.dumps(c)),
+            )
+        self.db.execute("COMMIT")
+
+    # ---- sessions
+    def start_session(self, stop_at: str | None, host: dict, bench_cpu: int | None) -> int:
+        cur = self.db.execute("INSERT INTO sessions (started_at, stop_at, host, bench_cpu) VALUES (?,?,?,?)",
+                              (now(), stop_at, json.dumps(host), bench_cpu))
+        return cur.lastrowid
+
+    def end_session(self, session_id: int, reason: str) -> None:
+        self.db.execute("UPDATE sessions SET ended_at=?, end_reason=? WHERE session_id=?", (now(), reason, session_id))
+
+    # ---- progress
+    def done_keys(self) -> set[tuple[str, int]]:
+        return {(r[0], r[1]) for r in self.db.execute("SELECT case_id, pass_idx FROM trials")}
+
+    def pruned(self) -> dict[str, str]:
+        return dict(self.db.execute("SELECT case_id, reason FROM pruned"))
+
+    def prune(self, case_id: str, reason: str) -> None:
+        self.db.execute("INSERT OR IGNORE INTO pruned VALUES (?,?,?)", (case_id, reason, now()))
+
+    def validated(self) -> set[str]:
+        return {r[0] for r in self.db.execute(
+            "SELECT case_id FROM validation GROUP BY case_id HAVING COUNT(*) >= 2")}
+
+    def save_validation(self, case_id: str, variant: str, v: dict) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO validation VALUES (?,?,?,?,?,?,?,?,?)",
+            (case_id, variant, v.get("max_iter"),
+             json.dumps([s.get("iter") for s in v.get("samples", [])]) if "samples" in v else None,
+             json.dumps(v.get("phases")), json.dumps(v.get("summary")), v.get("error") or v.get("skipped_error"),
+             v.get("raw_log_head"), now()),
+        )
+
+    def save_trial(self, trial: dict, measurements: list[dict]) -> None:
+        self.db.execute("BEGIN")
+        try:
+            cur = self.db.execute(
+                "INSERT INTO trials (case_id, pass_idx, session_id, status, started_at, finished_at, first_variant,"
+                " fingerprint, note) VALUES (?,?,?,?,?,?,?,?,?)",
+                (trial["case_id"], trial["pass_idx"], trial["session_id"], trial["status"], trial["started_at"],
+                 now(), trial.get("first_variant"), trial.get("fingerprint"), trial.get("note")),
+            )
+            tid = cur.lastrowid
+            for m in measurements:
+                self.db.execute(
+                    "INSERT INTO measurements VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (tid, m["variant"], m["rep"], m["seq"], m.get("init_wall"), m.get("init_cpu"),
+                     m.get("calc_wall"), m.get("calc_cpu"), m.get("sys_cpu_pct"), m.get("error"), m.get("started_at")),
+                )
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def counts(self) -> dict:
+        q = self.db.execute
+        return {
+            "cases": q("SELECT COUNT(*) FROM cases").fetchone()[0],
+            "trials_complete": q("SELECT COUNT(*) FROM trials WHERE status='complete'").fetchone()[0],
+            "trials_error": q("SELECT COUNT(*) FROM trials WHERE status='error'").fetchone()[0],
+            "measurements": q("SELECT COUNT(*) FROM measurements").fetchone()[0],
+            "pruned": q("SELECT COUNT(*) FROM pruned").fetchone()[0],
+            "max_pass": q("SELECT COALESCE(MAX(pass_idx), -1) FROM trials").fetchone()[0],
+            "comparability": dict(q("SELECT comparability, COUNT(*) FROM v_comparable GROUP BY 1").fetchall()),
+        }
+
+    def close(self) -> None:
+        self.db.close()

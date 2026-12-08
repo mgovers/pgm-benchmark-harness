@@ -1,0 +1,19 @@
+# Quick full-coverage run on small grids: all methods, all topologies, sym + asym.
+# Most repetitions are sub-millisecond; the whole plan takes a few minutes.
+[plan]
+name = "smoke"
+reps = 3
+warmup = 1
+passes = 1
+cooldown_s = 0.05
+max_rep_seconds = 5
+cost_budget = 1e7
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true, false]
+topology = ["radial", "light", "heavy"]
+n_nodes = [10, 100]
+batch = ["init", "single", 1, 10]
+threading = [-1]
+output = ["node"]
