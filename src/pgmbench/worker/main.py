@@ -108,13 +108,34 @@ def cmd_prepare(msg: dict) -> dict:
     }
 
 
+if sys.platform == "win32":
+    import ctypes
+
+    _k32 = ctypes.WinDLL("kernel32")
+    _k32.GetCurrentProcess.restype = ctypes.c_void_p  # pseudo-handle -1 must not be truncated to a 32-bit int
+    _k32.QueryProcessCycleTime.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong)]
+    _hproc = _k32.GetCurrentProcess()
+    _cyc = ctypes.c_ulonglong()
+
+    def _cycles() -> int:
+        """CPU cycles consumed by this process (QueryProcessCycleTime). Unlike process_time (15.6 ms ticks on
+        Windows) this is exact, and it does not advance while the process is descheduled."""
+        _k32.QueryProcessCycleTime(_hproc, ctypes.byref(_cyc))
+        return _cyc.value
+else:  # pragma: no cover
+    def _cycles() -> int | None:
+        return None
+
+
 def _timed(fn):
     c0 = time.process_time()
+    y0 = _cycles()
     w0 = time.perf_counter()
     result = fn()
     w1 = time.perf_counter()
+    y1 = _cycles()
     c1 = time.process_time()
-    return result, w1 - w0, c1 - c0
+    return result, w1 - w0, c1 - c0, (y1 - y0) if y0 is not None else None
 
 
 def cmd_rep(_: dict) -> dict:
@@ -124,9 +145,10 @@ def cmd_rep(_: dict) -> dict:
     gc.collect()
     gc.disable()
     try:
-        model, res["init_wall"], res["init_cpu"] = _timed(lambda: PowerGridModel(S.input_data))
+        model, res["init_wall"], res["init_cpu"], res["init_cycles"] = _timed(lambda: PowerGridModel(S.input_data))
         if case["batch"] != "init":
-            out, res["calc_wall"], res["calc_cpu"] = _timed(lambda: _calculate(model, case, S.update_data))
+            out, res["calc_wall"], res["calc_cpu"], res["calc_cycles"] = _timed(
+                lambda: _calculate(model, case, S.update_data))
             del out
     except Exception as e:  # noqa: BLE001 - a failing calculation is a result, not a crash
         res["error"] = f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"

@@ -162,6 +162,7 @@ def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed
         if symmetric:
             vs = initialize_array(DatasetType.input, ComponentType.sym_voltage_sensor, 1)
             vs["u_measured"] = U_RATED
+            vs["u_angle_measured"] = 0.0
             ps = initialize_array(DatasetType.input, ComponentType.sym_power_sensor, n_sens)
             ps["p_measured"] = p_sym * noise(n_sens)
             ps["q_measured"] = 0.3 * p_sym * noise(n_sens)
@@ -169,6 +170,8 @@ def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed
         else:
             vs = initialize_array(DatasetType.input, ComponentType.asym_voltage_sensor, 1)
             vs["u_measured"] = U_RATED / SQRT3
+            # with magnitude-only voltage measurement, asym iterative_linear SE does not converge on this set
+            vs["u_angle_measured"] = np.array([0.0, -2.0 * np.pi / 3.0, 2.0 * np.pi / 3.0])
             ps = initialize_array(DatasetType.input, ComponentType.asym_power_sensor, n_sens)
             p3 = np.concatenate([np.repeat(sym_load["p_specified"][:, None] / 3.0, 3, axis=1),
                                  asym_load["p_specified"],
@@ -242,9 +245,13 @@ def fingerprint(*datasets: dict | None) -> str:
             h.update(b"<none>")
             continue
         for name in sorted(ds, key=str):
-            arr = np.ascontiguousarray(ds[name])
+            arr = ds[name]
             h.update(str(name).encode())
-            h.update(str(arr.dtype.descr).encode())
             h.update(str(arr.shape).encode())
-            h.update(arr.tobytes())
+            # field by field: structured arrays are aligned and their padding bytes are uninitialised
+            for field in arr.dtype.names:
+                col = np.ascontiguousarray(arr[field])
+                h.update(field.encode())
+                h.update(str(col.dtype).encode())
+                h.update(col.tobytes())
     return h.hexdigest()[:16]

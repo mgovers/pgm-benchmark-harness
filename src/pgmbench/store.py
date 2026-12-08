@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS trials (
 );
 CREATE TABLE IF NOT EXISTS measurements (
     trial_id INTEGER NOT NULL, variant TEXT NOT NULL, rep INTEGER NOT NULL, seq INTEGER NOT NULL,
-    init_wall REAL, init_cpu REAL, calc_wall REAL, calc_cpu REAL,
+    init_wall REAL, init_cpu REAL, calc_wall REAL, calc_cpu REAL,  -- seconds (cpu: 15.6 ms resolution on Windows)
+    init_cycles INTEGER, calc_cycles INTEGER,          -- exact process CPU cycles (QueryProcessCycleTime)
     sys_cpu_pct REAL,                                   -- system-wide CPU utilisation during the rep
     error TEXT, started_at TEXT,
     PRIMARY KEY (trial_id, variant, rep)
@@ -135,9 +136,10 @@ class Store:
             tid = cur.lastrowid
             for m in measurements:
                 self.db.execute(
-                    "INSERT INTO measurements VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO measurements VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (tid, m["variant"], m["rep"], m["seq"], m.get("init_wall"), m.get("init_cpu"),
-                     m.get("calc_wall"), m.get("calc_cpu"), m.get("sys_cpu_pct"), m.get("error"), m.get("started_at")),
+                     m.get("calc_wall"), m.get("calc_cpu"), m.get("init_cycles"), m.get("calc_cycles"),
+                     m.get("sys_cpu_pct"), m.get("error"), m.get("started_at")),
                 )
             self.db.execute("COMMIT")
         except BaseException:

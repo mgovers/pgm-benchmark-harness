@@ -327,7 +327,8 @@ class Runner:
                 r = self.workers[v].call({"cmd": "rep"}, timeout=rep_timeout)
                 self._check_cancel()
                 m = {"variant": v, "rep": rep, "seq": seq, "sys_cpu_pct": psutil.cpu_percent(), "started_at": t_start,
-                     **{k: r.get(k) for k in ("init_wall", "init_cpu", "calc_wall", "calc_cpu", "error")}}
+                     **{k: r.get(k) for k in ("init_wall", "init_cpu", "calc_wall", "calc_cpu", "init_cycles", "calc_cycles",
+                                                 "error")}}
                 ms.append(m)
                 seq += 1
                 if (m.get("init_wall") or 0) + (m.get("calc_wall") or 0) > plan.max_rep_seconds:
