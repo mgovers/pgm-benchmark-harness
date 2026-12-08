@@ -11,9 +11,9 @@ import numpy as np
 import pandas as pd
 
 from pgmbench import paths
-from pgmbench.plan import expand, plan_from_raw
 
-BATCH_ORDER = ["init", "single", "1", "10", "100", "1000", "10000", "100000"]
+# relative difference of mean u_pu between the variants above which results count as different
+RESULT_TOL = 1e-6
 
 
 def batch_scenarios(b: str) -> int:
@@ -22,23 +22,68 @@ def batch_scenarios(b: str) -> int:
     return special[str(b)] if str(b) in special else int(b)
 
 
+def batch_order(values) -> list[str]:
+    return sorted({str(v) for v in values}, key=lambda b: (b != "init", b != "single",
+                                                            int(b) if b.isdigit() else 0))
+
+
 @dataclass
 class Campaign:
     name: str
     meta: dict
-    plan_cases: pd.DataFrame  # all cases of the plan (incl. over-budget ones are absent)
-    cases: pd.DataFrame
+    cases: pd.DataFrame  # the campaign's frozen case list, with dimensions
     trials: pd.DataFrame
-    reps: pd.DataFrame  # one row per (trial, variant, rep) of completed trials, with case dims
+    reps: pd.DataFrame  # plain wall-clock reps of completed trials, with case dims
+    core: pd.DataFrame  # benchmark-logger reps (C++ core time) of completed trials
     validation: pd.DataFrame
-    comparable: pd.DataFrame
+    comparable: pd.DataFrame  # case_id -> comparability (+ details)
     pruned: pd.DataFrame
     sessions: pd.DataFrame
 
 
 def _connect(db: Path) -> sqlite3.Connection:
-    # read-only + no locks taken that could block the writer (WAL readers never block writers)
+    # read-only; WAL readers never block the writer
     return sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+
+
+def _case_dims(df: pd.DataFrame, specs: dict) -> pd.DataFrame:
+    df["batch"] = df["batch"].astype(str)
+    df["symmetric"] = df["symmetric"].astype(bool)
+    df["scenarios"] = df["batch"].map(batch_scenarios)
+    df["load_scale"] = df["case_id"].map(lambda c: float(specs.get(c, {}).get("load_scale", 1.0)))
+    return df
+
+
+def _comparability(validation: pd.DataFrame, view: pd.DataFrame) -> pd.DataFrame:
+    """Iteration counts (SQL view) + result values (summary JSON) -> one row per case."""
+    comp = view.set_index("case_id").copy() if len(view) else pd.DataFrame(
+        columns=["comparability", "main_max_iter", "branch_max_iter"]).rename_axis("case_id")
+    if len(validation) == 0:
+        return comp
+    summ = {(r.case_id, r.variant): json.loads(r.summary) if r.summary else {} for r in validation.itertuples()}
+    rel, checked = {}, {}
+    for cid in comp.index:
+        a, b = summ.get((cid, "main"), {}), summ.get((cid, "branch"), {})
+        va = [a.get("u_pu_mean")] + list(a.get("sample_u_pu_mean") or [])
+        vb = [b.get("u_pu_mean")] + list(b.get("sample_u_pu_mean") or [])
+        diffs = [abs(x - y) / max(abs(x), 1e-12) for x, y in zip(va, vb) if x is not None and y is not None]
+        rel[cid] = max(diffs) if diffs else np.nan
+        checked[cid] = "all" if a.get("all_scenarios_checked") else ("n/a" if "sample_u_pu_mean" not in a
+                                                                     else "sampled")
+    comp["result_max_rel_diff"] = pd.Series(rel)
+    comp["iter_check"] = pd.Series(checked)
+    bad = (comp["comparability"] == "comparable") & (comp["result_max_rel_diff"] > RESULT_TOL)
+    comp.loc[bad, "comparability"] = "result_mismatch"
+    return comp
+
+
+def _timed(df: pd.DataFrame, wall: tuple[str, str], cycles: tuple[str, str] | None) -> pd.DataFrame:
+    is_init = df["batch"] == "init"
+    df["t"] = np.where(is_init, df[wall[0]], df[wall[1]])
+    if cycles:
+        df["cycles"] = np.where(is_init, df[cycles[0]], df[cycles[1]]).astype(float)
+    df["started"] = pd.to_datetime(df["started_at"])
+    return df
 
 
 def load(campaign: str) -> Campaign:
@@ -47,31 +92,25 @@ def load(campaign: str) -> Campaign:
         raise FileNotFoundError(db)
     con = _connect(db)
     q = lambda sql: pd.read_sql_query(sql, con)  # noqa: E731
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
     meta = {k: json.loads(v) for k, v in con.execute("SELECT key, value FROM meta")}
     cases = q("SELECT * FROM cases")
+    specs = {r.case_id: json.loads(r.spec) for r in cases.itertuples()}
     trials = q("SELECT * FROM trials")
     reps = q("SELECT * FROM v_measurements")
+    core = q("SELECT * FROM v_core_measurements") if "v_core_measurements" in tables else pd.DataFrame()
     validation = q("SELECT * FROM validation")
-    comparable = q("SELECT * FROM v_comparable")
+    comparable = _comparability(validation, q("SELECT * FROM v_comparable"))
     pruned = q("SELECT * FROM pruned")
     sessions = q("SELECT * FROM sessions")
     con.close()
 
-    plan_cases = pd.DataFrame(expand(plan_from_raw(meta["plan"]))) if "plan" in meta else cases
-    for df in (cases, reps):
-        df["batch"] = df["batch"].astype(str)
-        df["symmetric"] = df["symmetric"].astype(bool)
-        df["scenarios"] = df["batch"].map(batch_scenarios)
-    if "batch" in plan_cases:
-        plan_cases["batch"] = plan_cases["batch"].astype(str)
-        plan_cases["case_id"] = plan_cases["id"]
-
+    cases = _case_dims(cases, specs)
     if len(reps):
-        # the timed quantity: model construction for init-only cases, the calculation otherwise
-        is_init = reps["batch"] == "init"
-        reps["t"] = np.where(is_init, reps["init_wall"], reps["calc_wall"])
-        reps["cycles"] = np.where(is_init, reps["init_cycles"], reps["calc_cycles"]).astype(float)
-        reps["t_total"] = reps["init_wall"] + reps["calc_wall"].fillna(0.0)
-        reps["ghz"] = reps["cycles"] / reps["t"] / 1e9  # effective clock while measured
-        reps["started"] = pd.to_datetime(reps["started_at"])
-    return Campaign(campaign, meta, plan_cases, cases, trials, reps, validation, comparable, pruned, sessions)
+        reps = _timed(_case_dims(reps, specs), ("init_wall", "calc_wall"), ("init_cycles", "calc_cycles"))
+    if len(core):
+        core = _case_dims(core, specs)
+        core = _timed(core, ("init_core", "calc_core"), ("init_cycles", "calc_cycles"))
+        core["t_wall"] = np.where(core["batch"] == "init", core["init_wall"], core["calc_wall"])
+    return Campaign(campaign, meta, cases, trials, reps, core, validation, comparable.reset_index(), pruned,
+                    sessions)

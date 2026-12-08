@@ -15,14 +15,14 @@ def run_report(campaigns: list[str], metric: str = "wall", margin: float = 0.02,
     # stay off the benchmark core and below normal priority, so a running benchmark is not disturbed
     _, others = sysinfo.pick_benchmark_cpu()
     sysinfo.place_controller(others)
-    s = Settings(metric="t" if metric == "wall" else "cycles", margin=margin, drop_noisy=not keep_noisy)
+    s = Settings(metric=metric, margin=margin, drop_noisy=not keep_noisy)
     while True:
         for c in campaigns:
             t0 = time.perf_counter()
             try:
                 out = build_report(c, s)
                 print(f"[{time.strftime('%H:%M:%S')}] {c}: {out} ({time.perf_counter() - t0:.1f} s)"
-                      f"  -> also served at http://127.0.0.1:8765/report/{c}", flush=True)
+                      f"  -> also served at http://127.0.0.1:8765/report/{c}" + ("" if metric == "wall" else f"?metric={metric}"), flush=True)
             except Exception:  # noqa: BLE001 - keep watching
                 print(f"[{time.strftime('%H:%M:%S')}] {c}: report failed\n{traceback.format_exc()}", flush=True)
         if not watch:

@@ -67,6 +67,15 @@ def place_worker(pid: int, lp: int | None) -> None:
         p.nice(psutil.HIGH_PRIORITY_CLASS)
 
 
+def check_placement(pid: int, lp: int | None) -> dict:
+    """Verify affinity and priority of the process that actually runs the benchmark."""
+    p = psutil.Process(pid)
+    aff = p.cpu_affinity()
+    prio = p.nice()
+    ok = (lp is None or aff == [lp]) and (sys.platform != "win32" or prio == psutil.HIGH_PRIORITY_CLASS)
+    return {"ok": ok, "affinity": aff, "priority": int(prio)}
+
+
 def place_controller(others: list[int]) -> None:
     """Keep the controller/REST server off the benchmark core and at lower priority."""
     p = psutil.Process()
@@ -95,7 +104,8 @@ def host_info() -> dict:
 
 
 def parse_stop_at(value: str | None, now: dt.datetime | None = None) -> dt.datetime | None:
-    """'never' -> None; '07:30' -> next occurrence of 07:30 local time; ISO datetimes are taken literally; '+8h'/'+90m' relative."""
+    """'never' -> None; '07:30' or '07:30:00' -> next occurrence (local time); '+8h' / '+90m' relative (unit
+    required); anything else must be an ISO datetime."""
     if not value:
         return None
     now = now or dt.datetime.now()
@@ -103,10 +113,19 @@ def parse_stop_at(value: str | None, now: dt.datetime | None = None) -> dt.datet
     if value.lower() in ("never", "none", ""):
         return None
     if value.startswith("+"):
-        num, unit = float(value[1:-1]), value[-1].lower()
-        return now + dt.timedelta(hours=num) if unit == "h" else now + dt.timedelta(minutes=num)
-    if len(value) <= 5 and ":" in value:
-        h, m = (int(x) for x in value.split(":"))
-        t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        unit = value[-1].lower()
+        if unit not in ("h", "m"):
+            raise ValueError(f"relative stop time needs a unit: '+8h' or '+90m', got {value!r}")
+        num = float(value[1:-1])
+        return now + (dt.timedelta(hours=num) if unit == "h" else dt.timedelta(minutes=num))
+    if "T" not in value and "-" not in value and ":" in value:
+        parts = [int(x) for x in value.split(":")]
+        if len(parts) not in (2, 3):
+            raise ValueError(f"cannot parse stop time {value!r}")
+        h, m, sec = (parts + [0])[:3]
+        t = now.replace(hour=h, minute=m, second=sec, microsecond=0)
         return t if t > now else t + dt.timedelta(days=1)
-    return dt.datetime.fromisoformat(value)
+    try:
+        return dt.datetime.fromisoformat(value)
+    except ValueError as e:
+        raise ValueError(f"cannot parse stop time {value!r}: use 07:30, +8h, +90m, ISO datetime or never") from e

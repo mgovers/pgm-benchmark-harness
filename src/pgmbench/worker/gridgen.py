@@ -7,10 +7,14 @@ fingerprint of the generated buffers.
 Topologies (all nodes at 10.5 kV, node 0 is a stiff source "hub"):
 
 * ``radial``: feeders of (at most) 20 nodes hanging off the hub. Tree -> no fill-in, ~O(N).
-* ``light``:  radial + a few short tie lines (~3% of nodes) between neighbouring feeders at equal depth
-             (or 3 nodes further down the same feeder), creating many small, local cycles.
+* ``light``:  radial + short tie lines at ~3% of the nodes, each connecting a node to the node 3 positions
+             further down the same feeder: many small, local cycles of 4 lines that do not pass the hub.
 * ``heavy``:  square lattice (wheelbarrow/transmission-like heavy meshing), fed from the hub at one
              corner and the middle of the first row. Large cycles, substantial LU fill-in.
+
+Every non-hub node has a ``sym_load``; every 10th non-hub node also an ``asym_load``. ``load_scale`` scales all
+loads (default 1: lightly loaded, few iterations; larger values push iterative methods towards more
+iterations and convergence edge cases).
 """
 
 from __future__ import annotations
@@ -39,27 +43,15 @@ def _topology(kind: str, n_nodes: int, rng: np.random.Generator) -> tuple[np.nda
         frm = np.where(depth == 0, 0, idx - 1)
         to = idx
         if kind == "light":
-            n_ties = max(1, round(0.03 * n))
-            n_feeders = int(feeder.max()) + 1
-            starts = rng.choice(idx, size=min(n_ties, len(idx)), replace=False)
-            tie_f, tie_t = [], []
-            for s in starts:
-                p = s - 1
-                f, d = divmod(p, FEEDER_LEN)
-                other = None
-                if f + 1 < n_feeders:
-                    cand = (f + 1) * FEEDER_LEN + d + 1
-                    if cand < n:
-                        other = cand
-                if other is None and d + 3 < FEEDER_LEN and s + 3 < n:
-                    other = s + 3
-                if other is not None:
-                    tie_f.append(s)
-                    tie_t.append(other)
-            if not tie_f and n > 4:
-                tie_f, tie_t = [1], [4]
-            frm = np.concatenate([frm, np.asarray(tie_f, dtype=frm.dtype)])
-            to = np.concatenate([to, np.asarray(tie_t, dtype=to.dtype)])
+            # local loop: node s -> node s+3 on the same feeder (cycle s, s+1, s+2, s+3: 4 lines)
+            ok = (depth + 3 < FEEDER_LEN) & (idx + 3 < n)
+            cand = idx[ok]
+            if len(cand) == 0:
+                raise ValueError("light mesh needs at least 5 nodes")
+            n_ties = min(max(1, round(0.03 * n)), len(cand))
+            starts = np.sort(rng.choice(cand, size=n_ties, replace=False))
+            frm = np.concatenate([frm, starts])
+            to = np.concatenate([to, starts + 3])
         return frm, to
     if kind == "heavy":
         m = n - 1
@@ -80,7 +72,14 @@ def _topology(kind: str, n_nodes: int, rng: np.random.Generator) -> tuple[np.nda
     raise ValueError(f"unknown topology {kind!r}")
 
 
-def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed: int) -> dict:
+def file_hash(path: str) -> str:
+    with open(path, "rb") as f:
+        data = f.read().replace(bytes([13, 10]), bytes([10]))  # line-ending independent
+        return hashlib.sha256(data).hexdigest()[:16]
+
+
+def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed: int,
+                   load_scale: float = 1.0) -> dict:
     rng = np.random.default_rng([seed, n_nodes, ["radial", "light", "heavy"].index(topology)])
     frm, to = _topology(topology, n_nodes, rng)
     n_lines = len(frm)
@@ -122,7 +121,7 @@ def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed
 
     load_nodes = node["id"][1:]
     n_loads = len(load_nodes)
-    base_p = min(20e3, 5e6 / max(n_loads, 1))
+    base_p = min(20e3, 5e6 / max(n_loads, 1)) * load_scale
     sym_load = initialize_array(DatasetType.input, ComponentType.sym_load, n_loads)
     sym_load["id"] = ids(n_loads)
     sym_load["node"] = load_nodes
@@ -158,7 +157,8 @@ def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed
         n_sens = len(appliances)
         term = np.concatenate([np.full(n_loads + n_asym, 4, dtype=np.int8), np.array([2], dtype=np.int8)])  # 4=load,2=source
         p_sym = np.concatenate([sym_load["p_specified"], asym_load["p_specified"].sum(axis=1),
-                                [-(sym_load["p_specified"].sum() + asym_load["p_specified"].sum())]])
+                                # source: generator reference direction (positive = injected into the grid)
+                                [sym_load["p_specified"].sum() + asym_load["p_specified"].sum()]])
         if symmetric:
             vs = initialize_array(DatasetType.input, ComponentType.sym_voltage_sensor, 1)
             vs["u_measured"] = U_RATED

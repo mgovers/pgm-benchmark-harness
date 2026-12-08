@@ -3,17 +3,19 @@
 A case is one point in the search space::
 
     calc (pf|se|sc) x method x symmetric x topology (radial|light|heavy) x n_nodes x batch x threading
+    x load_scale
 
 ``batch`` is ``"init"`` (model construction only), ``"single"`` (no update dataset) or an int (batch
-calculation with that many scenarios). Init-only cases do not depend on the calculation method, so
-they are de-duplicated (method ``"-"``).
+calculation with that many scenarios). Init-only cases do not depend on the calculation method (method ``"-"``).
 
 The full factorial is unmanageable for large / heavily meshed grids with many scenarios, so cases whose
-estimated cost exceeds ``cost_budget`` are dropped at plan time. The remaining set still spans the
-(n_nodes x batch) plane per (calc, method, symmetry, topology), which is what the scaling model
-``t ~ a + b*n + c*n*s (+ mesh terms)`` needs. In addition, the runner prunes at run time: once a case
-exceeds ``max_rep_seconds`` per repetition, every case that dominates it (same everything, larger or
-equal n_nodes and batch) is skipped.
+*estimated time per repetition* exceeds ``cost_budget`` (microseconds) are dropped at plan time. The
+remaining set still spans the (n_nodes x batch) plane per configuration. At run time a case whose
+median repetition exceeds ``max_rep_seconds`` is kept as a boundary case, and every case that dominates it
+(same everything, larger or equal n_nodes and batch) is skipped.
+
+When a campaign is created, the expanded case list is frozen into its database; resumes run exactly that
+list, so later edits of this cost model or of a config never change a running campaign.
 """
 
 from __future__ import annotations
@@ -36,19 +38,24 @@ ALL_METHODS = {
 ITERATIVE = {("pf", "newton_raphson"), ("pf", "iterative_current"), ("se", "iterative_linear"),
              ("se", "newton_raphson")}
 
+PLAN_KEYS = ("seed", "reps", "core_reps", "warmup", "passes", "cooldown_s", "max_rep_seconds",
+             "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at")
+
 
 @dataclass
 class Plan:
     name: str
     seed: int = 20261208
-    reps: int = 3
+    reps: int = 3  # timed wall-clock reps per variant per trial (>= 3)
+    core_reps: int = 0  # extra reps per variant with PGM's benchmark logger (C++ core time, no Python wrapper)
     warmup: int = 1
     passes: int = 1  # 0 = keep looping until stopped / stop time
     cooldown_s: float = 0.25
     max_rep_seconds: float = 30.0
     rep_timeout_factor: float = 10.0
-    validate_samples: int = 8
-    cost_budget: float = 2e6
+    validate_samples: int = 32
+    cost_budget: float = 5e6  # microseconds per repetition (estimated)
+    stop_at: str | None = None
     dims: dict = field(default_factory=dict)
     methods: dict = field(default_factory=lambda: dict(ALL_METHODS))
     raw: dict = field(default_factory=dict)
@@ -58,80 +65,93 @@ class Plan:
         return self.passes <= 0
 
 
-def load_plan(name_or_path: str) -> Plan:
-    p = Path(name_or_path)
-    if not p.suffix:
-        p = paths.CONFIGS / f"{name_or_path}.toml"
-    raw = tomllib.loads(p.read_text())
+def _apply(plan: Plan, raw: dict) -> Plan:
     cfg = raw.get("plan", {})
-    plan = Plan(name=cfg.get("name", p.stem), raw=raw)
-    for k in ("seed", "reps", "warmup", "passes", "cooldown_s", "max_rep_seconds", "rep_timeout_factor",
-              "validate_samples", "cost_budget"):
+    for k in PLAN_KEYS:
         if k in cfg:
             setattr(plan, k, cfg[k])
     if plan.reps < 3:
         raise ValueError("reps must be >= 3")
+    if plan.core_reps not in (0,) and plan.core_reps < 3:
+        raise ValueError("core_reps must be 0 or >= 3")
     plan.dims = raw["dims"]
     if "methods" in raw:
         plan.methods = raw["methods"]
     return plan
+
+
+def load_plan(name_or_path: str) -> Plan:
+    p = Path(name_or_path)
+    if not p.suffix:
+        p = paths.CONFIGS / f"{name_or_path}.toml"
+    if not p.exists():
+        raise FileNotFoundError(f"plan {name_or_path!r} not found ({p})")
+    raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    return _apply(Plan(name=raw.get("plan", {}).get("name", p.stem), raw=raw), raw)
 
 
 def plan_from_raw(raw: dict) -> Plan:
     """Rebuild a plan from the snapshot stored in a campaign (so resumes never depend on edited configs)."""
-    cfg = raw.get("plan", {})
-    plan = Plan(name=cfg.get("name", "plan"), raw=raw)
-    for k, v in cfg.items():
-        if k != "name" and hasattr(plan, k):
-            setattr(plan, k, v)
-    plan.dims = raw["dims"]
-    if "methods" in raw:
-        plan.methods = raw["methods"]
-    return plan
+    return _apply(Plan(name=raw.get("plan", {}).get("name", "plan"), raw=raw), raw)
+
+
+# ----------------------------------------------------------------------------------------------- cost model
+# Calibrated on the dev machine (P-core, MSVC release) from measured dev runs; unit = microseconds per rep.
+CALL_OVERHEAD_US = 300.0  # Python wrapper + dataset conversion per calculate call (dominates tiny grids)
+INIT_US_PER_NODE = 0.5
+# per node per scenario, symmetric, radial
+WORK_US = {("pf", "linear"): 0.36, ("pf", "linear_current"): 0.36, ("pf", "newton_raphson"): 0.85,
+           ("pf", "iterative_current"): 0.6, ("se", "iterative_linear"): 1.8, ("se", "newton_raphson"): 3.5,
+           ("sc", "iec60909"): 0.3}
+ASYM_FACTOR = {"pf": 4.0, "se": 3.0, "sc": 3.0}
 
 
 def mesh_factor(topology: str, n_nodes: int) -> float:
     if topology == "heavy":
-        return 1.0 + math.sqrt(n_nodes) / 2.0  # fill-in of a lattice grows super-linearly (calibrated at n=1000)
+        return 1.0 + n_nodes**0.7 / 7.5  # lattice fill-in (fitted at n = 1000 and 10000)
     if topology == "light":
         return 1.3
     return 1.0
 
 
-METHOD_FACTOR = {"newton_raphson": 4.0, "iterative_current": 3.0, "linear": 1.0, "linear_current": 1.0,
-                 "iterative_linear": 4.0, "iec60909": 1.0, "-": 0.5}
-
-CALC_FACTOR = {"pf": 1.0, "se": 2.0, "sc": 0.5}
-# one cost unit is roughly 1 microsecond of single-thread calculation time on the dev machine (P-core)
-SECONDS_PER_UNIT = 1.0e-6
-
-
 def est_cost(case: dict) -> float:
-    b = case["batch"]
-    scen = 1 if b in ("init", "single") else max(int(b), 1)
-    phase = 3.0 if not case["symmetric"] else 1.0
-    calc = CALC_FACTOR.get(case["calc"], 1.0)
-    return case["n_nodes"] * scen * mesh_factor(case["topology"], case["n_nodes"]) * \
-        METHOD_FACTOR.get(case["method"], 2.0) * phase * calc
+    """Estimated microseconds for one repetition (model construction + calculation)."""
+    n = case["n_nodes"]
+    init = CALL_OVERHEAD_US + INIT_US_PER_NODE * n * (1.3 if case["topology"] == "heavy" else 1.0)
+    if case["batch"] == "init":
+        return init
+    scen = 1 if case["batch"] == "single" else max(int(case["batch"]), 1)
+    per = WORK_US.get((case["calc"], case["method"]), 2.0)
+    if not case["symmetric"]:
+        per *= ASYM_FACTOR.get(case["calc"], 3.0)
+    load = 1.0 + 0.1 * max(math.log2(case.get("load_scale", 1.0)), 0.0)  # more iterations when loaded
+    return init + CALL_OVERHEAD_US + n * scen * per * mesh_factor(case["topology"], n) * load
+
+
+SECONDS_PER_UNIT = 1.0e-6
 
 
 def case_id(c: dict) -> str:
     sym = "sym" if c["symmetric"] else "asym"
-    return f"{c['calc']}.{c['method']}.{sym}.{c['topology']}.n{c['n_nodes']}.b{c['batch']}.t{c['threading']}"
+    ls = "" if c.get("load_scale", 1.0) == 1.0 else f".ls{c['load_scale']:g}"
+    return f"{c['calc']}.{c['method']}.{sym}.{c['topology']}.n{c['n_nodes']}.b{c['batch']}.t{c['threading']}{ls}"
 
 
 def expand(plan: Plan) -> list[dict]:
     d = plan.dims
-    calcs = d.get("calc", ["pf", "se", "sc"])
     cases: dict[str, dict] = {}
-    for calc, sym, topo, n, batch, thr in itertools.product(
-        calcs, d.get("symmetric", [True, False]), d.get("topology", ["radial", "light", "heavy"]),
-        d["n_nodes"], d["batch"], d.get("threading", [-1]),
+    for calc, sym, topo, n, batch, thr, ls in itertools.product(
+        d.get("calc", ["pf", "se", "sc"]), d.get("symmetric", [True, False]),
+        d.get("topology", ["radial", "light", "heavy"]), d["n_nodes"], d["batch"], d.get("threading", [-1]),
+        d.get("load_scale", [1.0]),
     ):
+        if batch == "init" and float(ls) != 1.0:
+            continue  # model construction does not depend on the loading
         methods = ["-"] if batch == "init" else plan.methods.get(calc, ALL_METHODS[calc])
         for method in methods:
             c = {"calc": calc, "method": method, "symmetric": bool(sym), "topology": topo, "n_nodes": int(n),
-                 "batch": batch, "threading": int(thr), "seed": int(plan.seed), "output": d.get("output", ["node"])}
+                 "batch": batch, "threading": int(thr), "load_scale": float(ls), "seed": int(plan.seed),
+                 "output": d.get("output", ["node"])}
             c["iterative"] = (calc, method) in ITERATIVE
             c["cost"] = est_cost(c)
             if c["cost"] > plan.cost_budget:
@@ -144,39 +164,49 @@ def expand(plan: Plan) -> list[dict]:
 def pass_order(plan: Plan, cases: list[dict], pass_idx: int) -> list[dict]:
     """Pass 0 runs cheapest-first (fast coverage + effective dominance pruning); later passes are shuffled
     with a pass-specific seed (deterministic, so resuming reproduces the same order)."""
-    if pass_idx == 0:
-        return list(cases)
-    order = list(cases)
-    random.Random(f"{plan.seed}-{pass_idx}").shuffle(order)
+    order = sorted(cases, key=lambda c: (c["cost"], c["id"]))
+    if pass_idx > 0:
+        random.Random(f"{plan.seed}-{pass_idx}").shuffle(order)
     return order
+
+
+def _bval(b) -> int:
+    return {"init": -1, "single": 0}[b] if isinstance(b, str) else int(b)
 
 
 def dominates(big: dict, small: dict) -> bool:
     """True if `big` is at least as expensive as `small` along n_nodes and batch, all else equal."""
     keys = ("calc", "method", "symmetric", "topology", "threading")
-    if any(big[k] != small[k] for k in keys):
+    if any(big[k] != small[k] for k in keys) or big.get("load_scale", 1.0) != small.get("load_scale", 1.0):
         return False
+    return big["n_nodes"] >= small["n_nodes"] and _bval(big["batch"]) >= _bval(small["batch"])
 
-    def bval(b):
-        return {"init": -1, "single": 0}.get(b, b) if isinstance(b, str) else int(b)
 
-    return big["n_nodes"] >= small["n_nodes"] and bval(big["batch"]) >= bval(small["batch"])
+def estimate_hours(plan: Plan, cases: list[dict]) -> tuple[float, float]:
+    """(hours per pass, one-off validation hours in pass 1)."""
+    per_rep = sum(c["cost"] for c in cases) * SECONDS_PER_UNIT
+    per_pass = per_rep * (plan.warmup + plan.reps + plan.core_reps) * 2 + len(cases) * plan.cooldown_s
+    validation = 0.0
+    for c in cases:
+        if c["batch"] == "init":
+            continue
+        scen = 1 if c["batch"] == "single" else int(c["batch"])
+        one = c["cost"] * SECONDS_PER_UNIT
+        per_scen = (c["cost"] - CALL_OVERHEAD_US) / max(scen, 1) * SECONDS_PER_UNIT + CALL_OVERHEAD_US * 2e-6
+        validation += 2 * (one + min(scen, plan.validate_samples) * per_scen)
+    return per_pass / 3600, validation / 3600
 
 
 def describe_plan(name: str) -> None:
     plan = load_plan(name)
     cases = expand(plan)
-    print(json.dumps({k: v for k, v in plan.raw.get("plan", {}).items()}, indent=1))
-    print(f"{len(cases)} cases after cost budget {plan.cost_budget:g}")
-    by = {}
+    print(json.dumps(plan.raw.get("plan", {}), indent=1))
+    print(f"{len(cases)} cases after cost budget {plan.cost_budget:g} us/rep")
+    by: dict = {}
     for c in cases:
-        by.setdefault((c["calc"], c["method"], "sym" if c["symmetric"] else "asym"), 0)
-        by[(c["calc"], c["method"], "sym" if c["symmetric"] else "asym")] += 1
+        k = (c["calc"], c["method"], "sym" if c["symmetric"] else "asym")
+        by[k] = by.get(k, 0) + 1
     for k, v in sorted(by.items()):
         print(f"  {'.'.join(k):40s} {v}")
-    units = sum(c["cost"] for c in cases)
-    # per trial: (warmup + reps) x 2 variants, plus a one-off validation (~1 full + samples x single scenario)
-    per_pass = units * SECONDS_PER_UNIT * (plan.warmup + plan.reps) * 2
-    validation = units * SECONDS_PER_UNIT * 2 * 1.2
-    print(f"total estimated cost units: {units:.3g} -> ~{per_pass / 3600:.2f} h per pass "
-          f"(+ ~{validation / 3600:.2f} h one-off validation in pass 1), excluding Python/init overhead")
+    h_pass, h_val = estimate_hours(plan, cases)
+    print(f"estimated ~{h_pass:.2f} h per pass (+ ~{h_val:.2f} h one-off validation in pass 1)")

@@ -7,28 +7,35 @@ seconds of each other on the same pinned core. Its paired log-ratio
 
     r = ln( median_reps(branch) / median_reps(main) )
 
-cancels most slow drift and background load. Trials of the same case are spread over the night(s) and are
-treated as independent replicates. With fewer than ``MIN_TRIALS`` trials, the analysis falls back to
-rep-level pairs (rep i of main vs rep i of branch inside the same ABBA block). That is optimistic
-(pseudo-replication), and such cases are flagged ``low_n``.
+cancels most slow drift and background load. Trials of the same case are spread over the night(s) and are the
+replicates. Reps inside one trial are NOT independent replicates, so a case gets a verdict only once it has
+at least ``MIN_TRIALS`` trials. Below that it is reported as ``insufficient trials`` with a point estimate
+only, and it is excluded from every aggregate, model and plot of verdicts.
 
-Hypotheses per case (margin delta, e.g. 2%), decided from the 90% CI of the geometric-mean ratio, which is
-equivalent to one-sided tests at alpha = 0.05 (TOST for equivalence):
+Hypotheses per case (margin delta, e.g. 2%), one-sided t-tests on the trial log-ratios:
 
-* ``regression``           CI entirely above 1 + delta     (branch is slower by more than the margin)
-* ``improvement``          CI entirely below 1 - delta     (branch is faster by more than the margin)
-* ``equivalent``           CI inside [1 - delta, 1 + delta]
-* ``possible regression``  CI above 1 but reaching beyond 1 + delta (significant, size unclear)
-* ``possible improvement`` CI below 1 but reaching beyond 1 - delta
-* ``inconclusive``         otherwise: needs more trials
+* H_reg:   the branch is slower    (mean log-ratio > 0)
+* H_imp:   the branch is faster    (mean log-ratio < 0)
+* H_equiv: |change| < delta        (TOST)
 
-p-values of the one-sided tests are BH-adjusted across cases (``q_regression``, ``q_improvement``).
+p-values are Benjamini-Hochberg adjusted within the family of trial-level cases of the same comparability
+class, controlling the false discovery rate at alpha (0.05) across the many cases. Verdicts:
+
+* ``regression`` / ``improvement``: BH-significant AND the 90% CI lies entirely beyond the margin
+* ``possible regression`` / ``possible improvement``: BH-significant, but the CI reaches inside the margin
+* ``equivalent``: BH-significant TOST
+* ``inconclusive``: none of the above (more trials needed, or a true effect close to the margin)
+
+The 90% CI shown for magnitude is not multiplicity-adjusted.
 
 Noise screening
 ---------------
-A rep is flagged noisy when its effective clock (process CPU cycles / wall time) is below
-``noise_ghz_frac`` x the case median. Time passed while the process was descheduled shows up as wall time
-without cycles. Noisy reps are excluded (configurable); the fraction is reported.
+``QueryProcessCycleTime`` counts at the constant TSC rate while the process runs, so for a rep of at least
+``noise_min_rep_s`` the *scheduled fraction* cycles / (wall x TSC rate) shows time lost to being
+descheduled. Reps below ``noise_sched_frac`` are dropped. It cannot see contention that does not
+deschedule the process (e.g. a busy SMT sibling, memory bandwidth); the paired design and trial-level
+replication are the defence against that. Sub-``noise_min_rep_s`` reps are never screened (the cycle
+counter is too coarse there).
 """
 
 from __future__ import annotations
@@ -44,48 +51,55 @@ VERDICT_ORDER = ["regression", "possible regression", "inconclusive", "equivalen
                  "improvement"]
 VERDICT_COLOR = {"regression": "#c0392b", "possible regression": "#e67e22", "inconclusive": "#95a5a6",
                  "equivalent": "#2e86c1", "possible improvement": "#58d68d", "improvement": "#1e8449",
-                 "error": "#000000"}
-DIMS = ["calc", "method", "symmetric", "topology", "n_nodes", "batch"]
+                 "insufficient trials": "#d5d8dc", "error": "#000000"}
 
 
 @dataclass
 class Settings:
-    metric: str = "t"  # t (wall seconds) | cycles
+    metric: str = "wall"  # wall | cycles | core
     margin: float = 0.02
     alpha: float = 0.05
-    noise_ghz_frac: float = 0.85
+    noise_sched_frac: float = 0.9
+    noise_min_rep_s: float = 0.02
     drop_noisy: bool = True
+
+    @property
+    def column(self) -> str:
+        return "cycles" if self.metric == "cycles" else "t"
 
 
 def screen_noise(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
     reps = reps.copy()
-    med = reps.groupby("case_id")["ghz"].transform("median")
-    reps["noisy"] = reps["ghz"] < s.noise_ghz_frac * med
-    reps["use"] = reps["error"].isna() & (~reps["noisy"] if s.drop_noisy else True)
+    reps["sched_frac"] = np.nan
+    reps["noisy"] = False
+    wall = reps["t_wall"] if "t_wall" in reps else reps["t"]  # core reps: screen on their wall time
+    if "cycles" in reps and reps["cycles"].notna().any():
+        long = (wall >= s.noise_min_rep_s) & reps["cycles"].notna()
+        if long.sum() >= 10:
+            tsc_hz = float(np.median(reps.loc[long, "cycles"] / wall[long]))
+            reps.loc[long, "sched_frac"] = reps.loc[long, "cycles"] / (wall[long] * tsc_hz)
+            reps["noisy"] = long & (reps["sched_frac"] < s.noise_sched_frac)
+    ok = reps["error"].isna() & reps[s.column].notna() & (reps[s.column] > 0)
+    reps["use"] = ok & (~reps["noisy"] if s.drop_noisy else True)
     return reps
 
 
 def trial_ratios(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
     """One row per completed trial: per-variant median of the usable reps and the paired log-ratio."""
     r = reps[reps["use"]]
-    med = r.pivot_table(index=["trial_id", "case_id", "pass_idx"], columns="variant", values=s.metric,
+    if r.empty:
+        return pd.DataFrame(columns=["trial_id", "case_id", "pass_idx", "main", "branch", "log_ratio", "started"])
+    med = r.pivot_table(index=["trial_id", "case_id", "pass_idx"], columns="variant", values=s.column,
                         aggfunc="median")
-    med = med.dropna(subset=["main", "branch"]).reset_index()
+    med = med.dropna(subset=[c for c in ("main", "branch") if c in med.columns]).reset_index()
+    if not {"main", "branch"} <= set(med.columns):
+        return pd.DataFrame(columns=["trial_id", "case_id", "pass_idx", "main", "branch", "log_ratio", "started"])
     med["log_ratio"] = np.log(med["branch"] / med["main"])
-    when = reps.groupby("trial_id")["started"].min()
-    med["started"] = med["trial_id"].map(when)
+    med["started"] = med["trial_id"].map(reps.groupby("trial_id")["started"].min())
     return med
 
 
-def rep_pairs(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
-    r = reps[reps["use"]]
-    p = r.pivot_table(index=["trial_id", "case_id", "rep"], columns="variant", values=s.metric).dropna()
-    p = p.reset_index()
-    p["log_ratio"] = np.log(p["branch"] / p["main"])
-    return p
-
-
-def _bh(p: np.ndarray) -> np.ndarray:
+def bh(p) -> np.ndarray:
     p = np.asarray(p, dtype=float)
     out = np.full_like(p, np.nan)
     ok = ~np.isnan(p)
@@ -101,135 +115,158 @@ def _bh(p: np.ndarray) -> np.ndarray:
     return out
 
 
-def summarize(x: np.ndarray, s: Settings) -> dict:
-    """Mean of log-ratios with t-based 90% (decision) and 95% CIs, one-sided p-values and a verdict."""
+def summarize(x, s: Settings) -> dict:
+    """Mean of log-ratios with t-based 90% / 95% CIs and one-sided p-values (no verdict)."""
     x = np.asarray(x, dtype=float)
     x = x[np.isfinite(x)]
     n = len(x)
-    d = np.log1p(s.margin)
-    out = {"n": n}
+    out: dict = {"n": n}
     if n == 0:
-        return out | {"verdict": "error"}
+        return out
     m = float(np.mean(x))
     out["ratio"] = float(np.exp(m))
     out["median_ratio"] = float(np.exp(np.median(x)))
     if n < 2:
-        return out | {"verdict": "inconclusive"}
+        return out
+    d = np.log1p(s.margin)
     sd = float(np.std(x, ddof=1))
     se = max(sd / np.sqrt(n), 1e-12)
     df = n - 1
-    t90 = stats.t.ppf(1 - s.alpha, df)
-    t95 = stats.t.ppf(0.975, df)
-    lo, hi = m - t90 * se, m + t90 * se
-    out.update(cv_pct=100 * sd, ci90_lo=float(np.exp(lo)), ci90_hi=float(np.exp(hi)),
+    t90, t95 = stats.t.ppf(1 - s.alpha, df), stats.t.ppf(0.975, df)
+    out.update(sd_pct=100 * sd, ci90_lo=float(np.exp(m - t90 * se)), ci90_hi=float(np.exp(m + t90 * se)),
                ci95_lo=float(np.exp(m - t95 * se)), ci95_hi=float(np.exp(m + t95 * se)),
-               p_regression=float(stats.t.sf(m / se, df)),
-               p_improvement=float(stats.t.cdf(m / se, df)),
+               p_regression=float(stats.t.sf(m / se, df)), p_improvement=float(stats.t.cdf(m / se, df)),
                p_equivalence=float(max(stats.t.sf((m + d) / se, df), stats.t.cdf((m - d) / se, df))))
-    if lo > d:
-        v = "regression"
-    elif hi < -d:
-        v = "improvement"
-    elif lo >= -d and hi <= d:
-        v = "equivalent"
-    elif lo > 0:
-        v = "possible regression"
-    elif hi < 0:
-        v = "possible improvement"
-    else:
-        v = "inconclusive"
-    out["verdict"] = v
     return out
 
 
+def verdict(row, s: Settings) -> str:
+    d = np.log1p(s.margin)
+    if pd.isna(row.get("q_regression")):
+        return "insufficient trials"
+    lo, hi = np.log(row["ci90_lo"]), np.log(row["ci90_hi"])
+    if row["q_regression"] < s.alpha:
+        return "regression" if lo > d else "possible regression"
+    if row["q_improvement"] < s.alpha:
+        return "improvement" if hi < -d else "possible improvement"
+    if row["q_equivalence"] < s.alpha:
+        return "equivalent"
+    return "inconclusive"
+
+
 def case_table(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Returns (per-case statistics, per-trial ratios, screened reps)."""
-    reps = screen_noise(camp.reps, s)
+    """Returns (per-case statistics, per-trial ratios, screened reps) for the selected metric."""
+    src = camp.core if s.metric == "core" else camp.reps
+    if src is None or len(src) == 0:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    reps = screen_noise(src, s)
     tr = trial_ratios(reps, s)
-    rp = rep_pairs(reps, s)
     rows = []
-    rep_lr = {cid: g["log_ratio"].to_numpy() for cid, g in rp.groupby("case_id")}
     for cid, g in tr.groupby("case_id"):
-        if len(g) >= MIN_TRIALS:
-            res = summarize(g["log_ratio"].to_numpy(), s) | {"level": "trial", "low_n": False}
-        else:
-            res = summarize(rep_lr.get(cid, np.array([])), s) | {"level": "rep", "low_n": True}
+        res = summarize(g["log_ratio"].to_numpy(), s)
         res["trials"] = len(g)
+        res["low_n"] = len(g) < MIN_TRIALS
         rows.append({"case_id": cid, **res})
     ct = pd.DataFrame(rows)
     if ct.empty:
         return ct, tr, reps
-    meta = camp.cases.set_index("case_id")
-    ct = ct.join(meta[["calc", "method", "symmetric", "topology", "n_nodes", "batch", "scenarios", "iterative"]],
-                 on="case_id")
-    comp = camp.comparable.set_index("case_id")["comparability"] if len(camp.comparable) else pd.Series(dtype=str)
-    ct["comparability"] = ct["case_id"].map(comp).fillna("unvalidated")
-    noisy = reps.groupby("case_id")["noisy"].mean()
-    ct["noisy_frac"] = ct["case_id"].map(noisy)
+    dims = ["calc", "method", "symmetric", "topology", "n_nodes", "batch", "scenarios", "threading", "load_scale",
+            "iterative"]
+    ct = ct.join(camp.cases.set_index("case_id")[dims], on="case_id")
+    comp = camp.comparable.set_index("case_id") if len(camp.comparable) else pd.DataFrame()
+    ct["comparability"] = ct["case_id"].map(comp["comparability"]) if "comparability" in comp else np.nan
+    ct["comparability"] = ct["comparability"].fillna("unvalidated")
+    for col in ("iter_check", "result_max_rel_diff"):
+        ct[col] = ct["case_id"].map(comp[col]) if col in comp else np.nan
+    ct["noisy_frac"] = ct["case_id"].map(reps.groupby("case_id")["noisy"].mean())
     medt = reps[reps["use"]].groupby(["case_id", "variant"])["t"].median().unstack()
     ct["main_s"] = ct["case_id"].map(medt.get("main"))
     ct["branch_s"] = ct["case_id"].map(medt.get("branch"))
-    for col in ("p_regression", "p_improvement"):
-        if col in ct:
-            ct["q" + col[1:]] = _bh(ct[col].to_numpy())
+
+    # BH within each comparability class, over trial-level cases only
+    for col in ("q_regression", "q_improvement", "q_equivalence"):
+        ct[col] = np.nan
+    eligible = ~ct["low_n"] & ct["p_regression"].notna() if "p_regression" in ct else pd.Series(False, ct.index)
+    for _, idx in ct[eligible].groupby("comparability").groups.items():
+        for p, qcol in (("p_regression", "q_regression"), ("p_improvement", "q_improvement"),
+                        ("p_equivalence", "q_equivalence")):
+            ct.loc[idx, qcol] = bh(ct.loc[idx, p].to_numpy())
+    ct["verdict"] = ct.apply(lambda r: verdict(r, s), axis=1)
     ct["label"] = ct.apply(case_label, axis=1)
     return ct, tr, reps
 
 
 def case_label(r) -> str:
     sym = "sym" if r["symmetric"] else "asym"
-    return f"{r['calc']}.{r['method']} {sym} {r['topology']} n={r['n_nodes']} b={r['batch']}"
+    extra = "" if r.get("load_scale", 1.0) == 1.0 else f" ls={r['load_scale']:g}"
+    extra += "" if r.get("threading", -1) == -1 else f" thr={r['threading']}"
+    return f"{r['calc']}.{r['method']} {sym} {r['topology']} n={r['n_nodes']} b={r['batch']}{extra}"
 
 
-def dimension_table(ct: pd.DataFrame, s: Settings, by: list[str] | None = None) -> pd.DataFrame:
-    """Aggregate per dimension value with cases as units: geometric mean of the per-case ratios with a
-    t-based CI across cases, plus verdict counts. Only comparable cases are used."""
-    c = ct[(ct["comparability"] == "comparable") & ct["ratio"].notna()].copy()
+def usable(ct: pd.DataFrame) -> pd.DataFrame:
+    """Cases that may enter comparisons: comparable and trial-level."""
+    if ct.empty:
+        return ct
+    return ct[(ct["comparability"] == "comparable") & ~ct["low_n"] & ct["ratio"].notna()]
+
+
+def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:
+    """Aggregates with cases as units (comparable, trial-level). Model construction (init-only cases) is a
+    different quantity and is aggregated separately. The cross-case geometric mean can hide opposite effects
+    in sub-groups: always read it together with the verdict counts."""
+    c = usable(ct).copy()
+    if c.empty:
+        return pd.DataFrame()
     c["log_ratio"] = np.log(c["ratio"])
     c["sym"] = np.where(c["symmetric"], "sym", "asym")
+    c["part"] = np.where(c["batch"] == "init", "init (model construction)", "calculation")
     rows = []
-    groups = [["sym"]] + [["sym", d] for d in ("calc", "method", "topology", "n_nodes", "batch")] if by is None \
-        else [by]
+    groups = [["part", "sym"]] + [["part", "sym", d] for d in ("calc", "method", "topology", "n_nodes", "batch",
+                                                               "load_scale")]
     for keys in groups:
         for vals, g in c.groupby(keys):
-            vals = vals if isinstance(vals, tuple) else (vals,)
+            if vals[0].startswith("init") and keys[-1] in ("method", "batch", "load_scale"):
+                continue
             res = summarize(g["log_ratio"].to_numpy(), s)
             counts = g["verdict"].value_counts().to_dict()
-            rows.append({"dimension": " x ".join(keys), "value": " / ".join(map(str, vals)), "cases": len(g),
-                         **{k: v for k, v in res.items() if k != "n"},
+            rows.append({"dimension": " x ".join(keys[1:]) or "sym", "value": " / ".join(map(str, vals[1:])),
+                         "part": vals[0], "cases": len(g),
+                         **{k: v for k, v in res.items() if k in ("ratio", "ci90_lo", "ci90_hi", "sd_pct")},
                          **{f"#{v}": counts.get(v, 0) for v in VERDICT_ORDER}})
     return pd.DataFrame(rows)
 
 
 def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
-    """Weighted least squares of the per-case log-ratio on the case dimensions (main effects), fitted separately
-    for sym and asym. Shows which dimension drives a difference while holding the others fixed."""
-    c = ct[(ct["comparability"] == "comparable") & ct["ratio"].notna() & ct["ci90_lo"].notna()].copy()
+    """OLS of the per-case log-ratio on the case dimensions (main effects), separately for sym and asym, with
+    heteroscedasticity-robust (HC1) standard errors. Cases are equally weighted (no single precise case can
+    dominate). Calculation cases only (comparable, trial-level)."""
+    c = usable(ct)
+    c = c[c["batch"] != "init"]
     out = []
     for sym, g in c.groupby("symmetric"):
-        if len(g) < 8:
-            continue
-        y = np.log(g["ratio"].to_numpy())
-        se = (np.log(g["ci90_hi"]) - np.log(g["ci90_lo"])).to_numpy() / (2 * 1.645)
-        w = 1.0 / np.maximum(se, 1e-4) ** 2
+        cm = g["calc"] + "." + g["method"]
         cols = {"intercept": np.ones(len(g)),
                 "log10(n_nodes)": np.log10(g["n_nodes"].to_numpy(float)),
-                "log10(scenarios+1)": np.log10(g["scenarios"].to_numpy(float) + 1)}
-        cm = g["calc"] + "." + g["method"]
+                "log10(scenarios)": np.log10(g["scenarios"].clip(lower=1).to_numpy(float)),
+                "log2(load_scale)": np.log2(g["load_scale"].to_numpy(float))}
         for lvl in sorted(cm.unique())[1:]:
             cols[f"[{lvl}]"] = (cm == lvl).to_numpy(float)
         for lvl in sorted(g["topology"].unique())[1:]:
             cols[f"[{lvl}]"] = (g["topology"] == lvl).to_numpy(float)
+        cols = {k: v for k, v in cols.items() if k == "intercept" or np.ptp(v) > 0}
         X = np.column_stack(list(cols.values()))
-        sw = np.sqrt(w)
-        beta, *_ = np.linalg.lstsq(X * sw[:, None], y * sw, rcond=None)
-        resid = (y - X @ beta) * sw
-        dof = max(len(y) - X.shape[1], 1)
-        sigma2 = float(resid @ resid / dof)
-        cov = sigma2 * np.linalg.pinv((X * w[:, None]).T @ X)
+        if len(g) < X.shape[1] + 5:
+            continue
+        y = np.log(g["ratio"].to_numpy())
+        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+        e = y - X @ beta
+        n, k = X.shape
+        xtx_inv = np.linalg.pinv(X.T @ X)
+        cov = xtx_inv @ (X.T * e**2) @ X @ xtx_inv * n / max(n - k, 1)  # HC1
         bse = np.sqrt(np.clip(np.diag(cov), 0, None))
-        for name, b, e in zip(cols, beta, bse):
+        ref = f"{sorted(cm.unique())[0]} / {sorted(g['topology'].unique())[0]}"
+        for name, b, se in zip(cols, beta, bse):
             out.append({"subset": "sym" if sym else "asym", "term": name, "effect_pct": 100 * (np.exp(b) - 1),
-                        "ci95_lo_pct": 100 * (np.exp(b - 1.96 * e) - 1), "ci95_hi_pct": 100 * (np.exp(b + 1.96 * e) - 1),
-                        "cases": len(g)})
+                        "ci95_lo_pct": 100 * (np.exp(b - 1.96 * se) - 1),
+                        "ci95_hi_pct": 100 * (np.exp(b + 1.96 * se) - 1), "cases": n, "reference": ref})
     return pd.DataFrame(out)

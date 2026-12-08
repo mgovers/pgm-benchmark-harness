@@ -2,6 +2,7 @@
 [plan]
 name = "probe"
 reps = 3
+core_reps = 3
 warmup = 1
 passes = 2
 cooldown_s = 0.1

@@ -116,8 +116,8 @@ def plan_info(plan: str) -> dict:
 
 
 @app.get("/report/{campaign}", summary="Latest analysis report (generate with `uv run pgmbench report <campaign>`)")
-def report(campaign: str, metric: Literal["wall", "cycles"] = "wall"):
-    f = (paths.RESULTS / campaign / ("report.html" if metric == "wall" else "report-cycles.html")).resolve()
+def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall"):
+    f = (paths.RESULTS / campaign / ("report.html" if metric == "wall" else f"report-{metric}.html")).resolve()
     if paths.RESULTS.resolve() not in f.parents or not f.exists():
         raise HTTPException(404, f"no report for {campaign!r}; run: uv run pgmbench report {campaign} --watch 30")
     return FileResponse(f, media_type="text/html")
@@ -157,6 +157,8 @@ def serve(host: str, port: int, start: str | None = None, plan: str | None = Non
                   "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n", flush=True)
         except (RuntimeError, ValueError, FileNotFoundError) as e:
             print(f"  could not start: {e}\n", flush=True)
+            if exit_when_done:
+                raise SystemExit(2) from e
     if exit_when_done:
         threading.Thread(target=_exit_watch, daemon=True).start()
     uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)

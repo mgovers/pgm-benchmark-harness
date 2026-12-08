@@ -31,7 +31,7 @@ The server prints:
 | action | request |
 |---|---|
 | start new campaign | `POST /start {"campaign": "overnight-1", "plan": "overnight"}` (stops at the plan's `stop_at = "07:30"`; override with `"stop_at"`, `"never"` disables) |
-| resume (next evening) | `POST /start {"campaign": "overnight-1", "stop_at": "07:30"}` |
+| resume (next evening) | `POST /start {"campaign": "overnight-1", "stop_at": "07:30"}`, or `uv run pgmbench serve --start overnight-1 --stop-at 07:30 --exit-when-done` (no `--plan` needed: the campaign keeps its own plan and frozen case list) |
 | stop after current trial | `POST /stop {"mode": "graceful"}` |
 | stop now (current trial discarded) | `POST /stop {"mode": "immediate"}` |
 | progress | `GET /status`, `GET /` |
@@ -39,63 +39,89 @@ The server prints:
 | dry-run a plan | `GET /plans/overnight` or `uv run pgmbench plan overnight` |
 | exit server | `POST /shutdown` (or Ctrl+C: the current trial is discarded, finished ones are kept) |
 
-`stop_at` accepts `07:30` (next occurrence), `+8h`, `+90m` or an ISO datetime. At the stop time the
-running trial is cancelled and discarded; every completed trial stays valid. Resuming continues in the
-same pass where it left off. A campaign refuses to resume if the wheels were rebuilt from different
-commits, because that would no longer be apples-to-apples. Use a new campaign name in that case.
+`stop_at` accepts `07:30` or `07:30:00` (next occurrence), `+8h`, `+90m`, an ISO datetime, or `never`. At
+the stop time the running trial is cancelled and discarded; every completed trial stays valid. Resuming
+continues in the same pass where it left off, over the case list frozen when the campaign was created
+(editing the plan file later does not change an existing campaign).
+
+Integrity checks on resume: a campaign refuses to continue if either wheel changed (sha256 of the wheel,
+not just the commit) or if the worker code (`worker/main.py`, `worker/gridgen.py`) changed, since either
+would break apples-to-apples. Use a new campaign name in that case. Rebuilding the *same* commit can
+produce a different wheel hash and is then refused too (conservative).
 
 Plans (`configs/*.toml`):
 
-* `tiny`: dev sanity check (52 cases, ~5 s)
-* `smoke`: all methods/topologies/symmetries on 10- and 100-node grids (288 cases, a few minutes)
-* `overnight`: the full scaling study (10 to 100k nodes, init-only to 10k scenarios, cost-capped),
-  `passes = 0` = keep re-measuring until stopped
+* `tiny`: dev sanity check
+* `smoke`: all methods/topologies/symmetries on 10- and 100-node grids, two load levels, 3 passes
+* `probe`: a few larger cases to calibrate the cost model
+* `overnight`: the full scaling study (10 to 100k nodes, init-only to 10k scenarios, cost-capped, about 2 h per
+  pass), `passes = 0` = keep re-measuring until stopped
+
+Plan keys: `reps` / `core_reps` (timed reps per variant per trial, without and with PGM's benchmark logger),
+`warmup`, `passes`, `cooldown_s` (pause between trials), `max_rep_seconds`, `rep_timeout_factor`,
+`validate_samples`, `cost_budget` (µs per rep), `stop_at`; dimensions under `[dims]`.
 
 ## What is measured
 
 Search space per case: `calc` (pf / se / sc) x `method` (pf: newton_raphson, iterative_current, linear,
 linear_current; se: iterative_linear, newton_raphson; sc: iec60909) x `symmetric` (sym / asym; for short
-circuit: three-phase vs single-phase-to-ground fault) x `topology` x `n_nodes` x `batch` x `threading`.
+circuit: three-phase vs single-phase-to-ground fault) x `topology` x `n_nodes` x `batch` x `threading` x
+`load_scale`.
 
-* **topology**: `radial` (feeders of 20 nodes off one stiff source), `light` (radial plus ~3% short tie lines
-  between neighbouring feeders: many small cycles), `heavy` (square lattice: transmission-like, large cycles,
-  significant LU fill-in).
+* **topology**: `radial` (feeders of 20 nodes off one stiff source), `light` (radial plus ~3% extra lines that
+  close small local loops within a feeder: node s to s+3), `heavy` (square lattice: transmission-like, many
+  cycles, significant LU fill-in).
+* **load_scale**: multiplies all loads (1 = lightly loaded; 20 gives u_min of about 0.86-0.98 p.u. depending on
+  the topology), so iterative methods need more iterations. Init-only cases use load_scale 1 only.
 * **batch**: `init` (model construction only), `single` (no update dataset), or `k` scenarios (batch update of
   all loads for PF, all power sensors for SE, fault location and impedance for SC).
-* Every grid has `sym_load` on all nodes plus `asym_load` on every 10th node, so the changed `asym_*` input
-  interfaces are always exercised.
+* Every non-source node has a `sym_load`, and every 10th node also an `asym_load`, so the changed `asym_*`
+  input interfaces are always exercised. SE uses voltage sensors with angle plus power sensors on all loads and
+  on the source.
 * Output is restricted to `node` (configurable) to bound memory for big batches.
 
-A case is dropped at plan time if its estimated cost exceeds `cost_budget`. One cost unit is about 1 µs
-(see `plan.py:est_cost`). At run time, a case slower than `max_rep_seconds` per repetition is still
-measured, but every case that dominates it (same everything, with n_nodes and batch at least as large) is
-skipped. The remaining cases span the (n_nodes x batch) plane per (calc, method, symmetry, topology), which
+A case is dropped at plan time if its estimated time per rep exceeds `cost_budget` (µs; a rough model in
+`plan.py`, calibrated on the probe runs: a planning heuristic, not a measurement). At run time, a case whose
+median rep is slower than `max_rep_seconds` is still measured, but every case that dominates it (same
+everything, with n_nodes, batch and load_scale at least as large) is skipped. A case that times out is
+pruned together with its dominating cases; a case whose worker crashes twice is pruned on its own (a crash
+says nothing about larger cases). The remaining cases span the (n_nodes x batch) plane per (calc, method, symmetry, topology), which
 is what a scaling fit `t ~ a + b*n + c*n*s (+ mesh terms)` needs, without the full factorial.
 
 ### One trial (= one case in one pass)
 
 1. Both workers (one process per variant, in their own venv with their own wheel) generate the case data
    deterministically from the seed. The orchestrator checks that both input fingerprints are identical.
-2. **Validation** (first time a case is seen, untimed): a run with PGM's benchmark logger records the
-   max iteration count of the batch, the iteration count of up to 8 sampled scenarios (each run on its own),
-   PGM's per-phase core timings and a small numeric summary of the results.
-3. Warmup: 1 rep per variant (discarded).
+2. **Validation** (first time a case is seen, untimed): the max iteration count of the batch, and the
+   iteration count and mean u_pu of every scenario when the batch has at most `validate_samples` (32)
+   scenarios, otherwise of a seeded sample of that size (always including scenario 0), each run on its own;
+   plus a small numeric summary of the results.
+3. Warmup: `warmup` reps per variant (discarded).
 4. `reps` (≥ 3) timed repetitions per variant, **interleaved ABBA** with a seeded random first variant. Each rep
-   times `PowerGridModel(input)` (init) and `calculate_*` (calc) separately: wall time (`perf_counter`), process
-   CPU time and exact process **CPU cycles** (`QueryProcessCycleTime`, which doesn't advance while the
-   process is descheduled), plus system-wide CPU utilisation during the rep.
-5. The trial and all its measurements are committed in one transaction. Cancelled trials leave nothing behind.
+   times `PowerGridModel(input)` (init) and `calculate_*` (calc) separately: wall time (`perf_counter`) and
+   process CPU time in TSC reference cycles (`QueryProcessCycleTime`: stops while the process is descheduled,
+   but counts at the constant TSC rate, not the actual core clock), plus the average utilisation of the other
+   cores during the rep.
+5. `core_reps` more ABBA reps with PGM's benchmark logger registered, recording PGM's own C++ timings:
+   model construction (event 1000) and calculation (1200 for a batch; 2000 + 3000 + 4000 for a single
+   calculation). This is the `core` metric; it excludes the Python wrapper and dataset conversion.
+6. The trial and all its measurements are committed in one transaction. Cancelled trials leave nothing behind.
+   The input fingerprint is checked between the variants and against earlier trials of the same case.
 
 ### Noise control (instead of waiting for a quiet machine)
 
 * Both workers are pinned to the **same performance core** (not core 0; E-cores are detected via
-  `GetSystemCpuSetInformation`) at HIGH priority. The controller/REST server runs on the other cores at
-  below-normal priority and serves status from memory.
+  `GetSystemCpuSetInformation`) at HIGH priority. The venv `python.exe` is a launcher with a child interpreter,
+  so placement is applied to both and verified on the interpreter pid the worker reports. The controller/REST
+  server runs on the other cores at below-normal priority and serves status from memory.
+* Limitation: the SMT sibling of the benchmark core cannot be reserved; other processes may run there and
+  share the core's execution resources. The paired design turns this into noise, not bias.
+* Workers run with `python -I` and a sanitised environment; each worker proves that it imports
+  `power_grid_model` from its own venv.
 * Paired, interleaved design: background bursts and thermal/frequency drift hit both variants alike, so
   per-trial ratios `branch/main` are far more stable than absolute times.
-* Breadth-first passes spread the repetitions of a case over the whole night: robust estimators
-  (median of per-trial ratios, trimmed means) filter out the noisy periods. `sys_cpu_pct`, wall vs cycles
-  and `calc_cycles` make it possible to discard or down-weight contaminated reps.
+* Breadth-first passes spread the trials of a case over the whole night, so one noisy period hits at most
+  one trial per case. `sys_cpu_pct` and the scheduled fraction (see the analysis) flag contaminated reps.
 * `threading = -1` (sequential) by default, so a single core is enough and timings are not affected by
   scheduling of the batch thread pool.
 
@@ -105,22 +131,29 @@ Results are not bitwise identical between builds (Eigen may or may not vectorise
 implementation), so for edge cases iterative methods may stop after a different number of iterations. The
 `v_comparable` view classifies every case:
 
-* `comparable`: same batch max iteration count and same iteration count for every sampled scenario
+* `comparable`: same batch max iteration count and same iteration count for every checked scenario
   (non-iterative methods are always comparable),
 * `iter_mismatch`: analyse separately (or aggregate only over many scenarios),
 * `error`: a calculation error in at least one variant.
+
+The analysis adds `result_mismatch`: equal iterations, but the mean u_pu of a checked scenario differs by more
+than 1e-6 (relative) between the builds.
 
 ## Data layout
 
 `results/<campaign>/results.sqlite` (WAL mode, safe to read while running):
 
-* `meta`: plan snapshot, build info (commit SHAs, wheel hashes, MSVC version), created_at
+* `meta`: plan snapshot, frozen case list, build info (commit SHAs, wheel hashes, MSVC version), worker code
+  fingerprint, schema version, created_at
 * `cases`: one row per case with all dimensions and estimated cost
 * `trials`: (case, pass) with status, session, first variant, input fingerprint
-* `measurements`: one row per (trial, variant, rep): `init_wall`, `calc_wall`, `*_cpu`, `*_cycles`, `sys_cpu_pct`, `seq`
+* `measurements`: one row per (trial, variant, rep): `init_wall`, `calc_wall`, `*_cycles`, `sys_cpu_pct`, `seq`
+  (the `*_cpu` columns are kept for schema compatibility but are no longer filled)
+* `core_measurements`: the logger reps: `init_core`, `calc_core` plus their wall time and cycles
 * `validation`: iteration counts, per-phase timings (PGM benchmark logger event codes), result summary
 * `pruned`, `sessions` (one per start/resume, with host info, stop reason and benchmark core)
-* views `v_measurements` (completed trials joined with case dimensions) and `v_comparable`
+* views `v_measurements`, `v_core_measurements` (completed trials joined with case dimensions) and
+  `v_comparable`
 
 Example:
 
@@ -155,38 +188,43 @@ uv run pgmbench report overnight-1 --watch 30
 
 Writes `results/<campaign>/report.html` (also served at `http://127.0.0.1:8765/report/<campaign>` and linked
 from the progress page) and CSVs in `results/<campaign>/analysis/` (`cases`, `dimensions`, `effects`,
-`scaling`, `trials`). Options: `--metric cycles` (exact CPU cycles instead of wall time, written to
-`report-cycles.html` / `analysis-cycles/`), `--margin 0.01` (equivalence margin), `--keep-noisy`.
+`scaling_trend`, `scaling_fit`, `trials`). Options: `--metric wall|cycles|core` (default wall; the others
+are written to `report-<metric>.html` / `analysis-<metric>/` and served at
+`/report/<campaign>?metric=<metric>`), `--margin 0.01` (equivalence margin δ), `--keep-noisy`.
 
 Statistics (`analysis/stats.py`):
 
-* unit = trial: paired log-ratio ln(median branch / median main) of the interleaved reps. Cases with fewer
-  than 3 trials fall back to rep-level pairs and are flagged `low_n` (optimistic CIs).
-* per case: geometric-mean ratio with 90% t-CI, used as one-sided tests at α = 0.05:
-  * **regression**: CI > 1+δ
-  * **improvement**: CI < 1−δ
-  * **equivalent**: CI within ±δ (TOST)
-  * **possible regression / improvement**: significant, but the CI crosses the margin
+* unit = trial: paired log-ratio ln(median branch / median main) of the interleaved reps of one trial.
+* per case with at least 3 trials: geometric-mean ratio with 90% t-CI, and one-sided t-tests for
+  H_reg (branch slower), H_imp (branch faster) and H_equiv (|change| < δ, TOST). The p-values are
+  Benjamini-Hochberg adjusted (FDR 5%) across all cases of the same comparability class.
+  * **regression** / **improvement**: q < 0.05 and the 90% CI entirely beyond ±δ
+  * **possible regression / improvement**: q < 0.05, but the CI reaches inside ±δ
+  * **equivalent**: TOST q < 0.05
   * **inconclusive**: otherwise
-
-  One-sided p-values are BH-adjusted across cases.
-* only *comparable* cases (identical iteration counts) are compared; iteration mismatches get their own
-  section, including a pooled estimate.
-* per dimension (sym/asym x calc, method, topology, n_nodes, batch): geometric mean over cases with a CI
-  across cases, plus verdict counts. A weighted least-squares effects model per symmetry shows which
-  dimension drives a difference while holding the others fixed.
-* noise: reps whose effective clock (cycles / wall time) is below 0.85 x the case median are dropped.
+  * **insufficient trials**: fewer than 3 trials; excluded from aggregates, models and plots
+* only *comparable* cases (identical iteration counts and results) are compared; mismatches get their own
+  section.
+* per dimension (sym/asym x calc, method, topology, n_nodes, batch, load_scale; init separate from
+  calculation): geometric mean over cases with a CI across cases, plus verdict counts. An OLS effects model
+  with HC1-robust errors per symmetry shows which dimension drives a difference while holding the others fixed.
+* scaling: per configuration, a cluster-robust regression of trial log-ratios on log10(n) and log10(scenarios)
+  (does the difference grow with size?), plus an indicative NNLS cost model
+  (`t = a + b·n + c·n·s`, with `n^1.5` terms for heavy meshes) without uncertainty.
+* noise: for reps of at least 20 ms, the scheduled fraction = cycles / (wall x TSC rate) estimates how much of
+  the rep the process actually ran; reps below 0.9 are dropped (`--keep-noisy` keeps them). Shorter reps are
+  not screened: the per-trial median and the paired design have to absorb their noise. This screen does not
+  catch contention from the SMT sibling or frequency changes.
 
 Visualisations:
 
 * pass progress, and a coverage map of the whole search space (trials per case; skipped, slow, mismatch
   and error marks)
 * verdict counts
-* box plots with every case as a hoverable point, per method / topology / n_nodes / batch, split by
-  sym and asym
+* box plots with every case as a hoverable point, per method / topology / n_nodes / batch / load_scale,
+  split by sym and asym
 * ratio vs problem size (n x scenarios)
 * forest plots (every case with its 90% CI)
-* scaling model per configuration (`t = a + b·n + c·n·s`, plus `n^1.5` terms for heavy meshes): per-term
-  ratios, including the hot-loop term `c`, and predicted ratios outside the measured region
-  (labelled as extrapolated)
+* scaling: trend table and the fitted cost model per configuration (dropdown), with measured vs
+  extrapolated predictions labelled
 * noise diagnostics over time

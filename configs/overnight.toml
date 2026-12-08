@@ -1,25 +1,30 @@
 # Full data gathering, meant to run overnight (and to be resumed on following evenings).
 #
-# Search space: calc x method x symmetry x topology x n_nodes x batch. The full factorial is unmanageable
-# (e.g. heavily meshed 100k-node grids with 10k scenarios), so cases whose estimated cost exceeds
-# `cost_budget` (~1 microsecond per unit, so ~cost_budget us per repetition) are dropped. What remains still
-# spans the (n_nodes x batch) plane per (calc, method, symmetry, topology), which isolates the terms of
+# Search space: calc x method x symmetry x topology x n_nodes x batch x load_scale. The full factorial is
+# unmanageable (e.g. heavily meshed 100k-node grids with 10k scenarios), so cases whose estimated time per
+# repetition exceeds `cost_budget` (microseconds, see plan.py:est_cost) are dropped. What remains still spans
+# the (n_nodes x batch) plane per configuration, which isolates the terms of
 #     t ~ a + b*n (+ b_mesh*mesh*n) + c*n*s (+ c_mesh*mesh*n*s)
-# Cases that turn out slower than `max_rep_seconds` per repetition prune every case that dominates them.
+# Cases slower than `max_rep_seconds` (median rep) are kept as boundary cases; cases dominating them are skipped.
+#
+# load_scale 20 loads the grids ~20x heavier (u_min down to ~0.86 pu on heavy meshes): more iterations and
+# more chance to hit iteration-count edge cases where Eigen and the custom tensors diverge.
 #
 # Passes are breadth-first: pass 1 measures every case (cheapest first), later passes re-measure all cases in
 # a shuffled order. `passes = 0` keeps going until the stop time / a stop request; resume continues the
-# current pass. Every trial = warmup + `reps` repetitions per variant, interleaved ABBA.
+# current pass. Every trial = warmup + `reps` wall-clock reps + `core_reps` core-timed reps per variant, all
+# interleaved ABBA. Verdicts need >= 3 trials per case, i.e. >= 3 passes.
 [plan]
 name = "overnight"
 reps = 3
+core_reps = 3
 warmup = 1
 passes = 0
 cooldown_s = 0.5
-max_rep_seconds = 20
+max_rep_seconds = 10
 rep_timeout_factor = 15
-validate_samples = 8
-cost_budget = 1.5e7
+validate_samples = 32
+cost_budget = 3e6
 # pre-configured stop time (next occurrence, local time); overridden by --stop-at / "stop_at" in POST /start
 stop_at = "07:30"
 
@@ -30,4 +35,5 @@ topology = ["radial", "light", "heavy"]
 n_nodes = [10, 100, 1000, 10000, 100000]
 batch = ["init", "single", 1, 10, 100, 1000, 10000]
 threading = [-1]
+load_scale = [1.0, 20.0]
 output = ["node"]

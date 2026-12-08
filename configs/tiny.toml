@@ -2,6 +2,7 @@
 [plan]
 name = "tiny"
 reps = 3
+core_reps = 3
 warmup = 1
 passes = 1
 cooldown_s = 0.0

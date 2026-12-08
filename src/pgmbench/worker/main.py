@@ -1,14 +1,19 @@
 """Benchmark worker: runs inside ONE variant environment (main or branch) and executes commands sent by
-the orchestrator as JSON lines on stdin. Replies are JSON lines prefixed with ``@@`` on stdout.
+the orchestrator as JSON lines on stdin. Replies are JSON lines prefixed with ``@@`` on a private copy of
+file descriptor 1; fd 1 itself is redirected to stderr so that C-level writes from the core cannot corrupt
+the protocol channel.
 
 Only depends on numpy and power_grid_model so that it runs in the bare variant venvs.
 
 Timing protocol of one repetition (``rep``):
     gc.collect(); gc.disable()
-    init  = PowerGridModel(input_data)                         (wall + process CPU time)
-    calc  = model.calculate_*(update_data=..., threading=...)  (wall + process CPU time)
+    init  = PowerGridModel(input_data)                         wall time + process CPU cycles
+    calc  = model.calculate_*(update_data=..., threading=...)  wall time + process CPU cycles
     gc.enable()
-CPU time vs wall time per phase is reported so that preempted (noisy) repetitions can be detected.
+``rep`` with ``core=true`` additionally registers PGM's benchmark logger and reports the C++-side totals
+(event 1000 build_model; 1200 total batch calculation in thread, or prepare+math+output phases
+(2000+3000+4000) for a single calculation), i.e. the runtime without the
+Python wrapper. Those reps are reported separately and never mixed with the plain wall-time reps.
 """
 
 from __future__ import annotations
@@ -20,7 +25,13 @@ import sys
 import time
 import traceback
 
-import numpy as np
+# --- protocol channel: keep a private dup of fd 1, then point fd 1 (and sys.stdout) at stderr
+_proto_fd = os.dup(1)
+os.dup2(2, 1)
+_OUT = os.fdopen(_proto_fd, "w", buffering=1, encoding="utf-8")
+sys.stdout = sys.stderr
+
+import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gridgen  # noqa: E402
@@ -28,13 +39,10 @@ import gridgen  # noqa: E402
 import power_grid_model as pgm  # noqa: E402
 from power_grid_model import CalculationMethod, ComponentType, PowerGridModel  # noqa: E402
 
-try:  # opt-in benchmark logger (iteration counts + per-phase timings); absent in old versions
+try:  # opt-in benchmark logger (iteration counts + per-phase timings)
     from power_grid_model._core.logger import Logger, LoggerType  # noqa: E402
 except ImportError:  # pragma: no cover
     Logger = LoggerType = None
-
-_OUT = sys.stdout
-sys.stdout = sys.stderr  # anything else printed must not corrupt the protocol channel
 
 
 def reply(obj: dict) -> None:
@@ -44,7 +52,6 @@ def reply(obj: dict) -> None:
 
 class State:
     case: dict | None = None
-    key: tuple | None = None
     input_data: dict | None = None
     update_data: dict | None = None
     grid_key: tuple | None = None
@@ -82,18 +89,22 @@ def _calculate(model: PowerGridModel, case: dict, update: dict | None):
 
 def cmd_hello(_: dict) -> dict:
     return {"pgm_version": pgm.__version__, "numpy_version": np.__version__, "pid": os.getpid(),
-            "python": sys.version.split()[0], "pgm_file": pgm.__file__, "has_logger": Logger is not None}
+            "python": sys.version.split()[0], "executable": sys.executable, "prefix": sys.prefix,
+            "pgm_file": pgm.__file__, "has_logger": Logger is not None,
+            "worker_files": {f: gridgen.file_hash(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))
+                             for f in ("main.py", "gridgen.py")}}
 
 
 def cmd_prepare(msg: dict) -> dict:
     case = msg["case"]
     t0 = time.perf_counter()
-    gkey = (case["topology"], case["n_nodes"], case["calc"], case["symmetric"], case["seed"])
+    load_scale = float(case.get("load_scale", 1.0))
+    gkey = (case["topology"], case["n_nodes"], case["calc"], case["symmetric"], case["seed"], load_scale)
     if gkey != S.grid_key:
         S.grid, S.grid_key = None, None
         gc.collect()
         S.grid = gridgen.generate_input(case["topology"], case["n_nodes"], case["calc"], case["symmetric"],
-                                        case["seed"])
+                                        case["seed"], load_scale=load_scale)
         S.grid_key = gkey
     batch = case["batch"]
     S.update_data = None
@@ -118,8 +129,9 @@ if sys.platform == "win32":
     _cyc = ctypes.c_ulonglong()
 
     def _cycles() -> int:
-        """CPU cycles consumed by this process (QueryProcessCycleTime). Unlike process_time (15.6 ms ticks on
-        Windows) this is exact, and it does not advance while the process is descheduled."""
+        """CPU time of this process in reference cycles (QueryProcessCycleTime, which counts at the constant
+        TSC rate, not the actual core clock). It only advances while a thread of the process runs, so
+        cycles / (wall x TSC rate) estimates the fraction of the wall time the process was scheduled."""
         _k32.QueryProcessCycleTime(_hproc, ctypes.byref(_cyc))
         return _cyc.value
 else:  # pragma: no cover
@@ -128,28 +140,47 @@ else:  # pragma: no cover
 
 
 def _timed(fn):
-    c0 = time.process_time()
     y0 = _cycles()
     w0 = time.perf_counter()
     result = fn()
     w1 = time.perf_counter()
     y1 = _cycles()
-    c1 = time.process_time()
-    return result, w1 - w0, c1 - c0, (y1 - y0) if y0 is not None else None
+    return result, w1 - w0, (y1 - y0) if y0 is not None else None
 
 
-def cmd_rep(_: dict) -> dict:
+CORE_INIT = "1000"  # build_model
+CORE_BATCH = "1200"  # total_batch_calculation_in_thread
+CORE_SINGLE_PHASES = ("2000", "3000", "4000")  # prepare + math_calculation + produce_output
+
+
+def cmd_rep(msg: dict) -> dict:
     case = S.case
-    res: dict = {}
+    core = bool(msg.get("core")) and Logger is not None
+    res: dict = {"core": core}
     model = None
     gc.collect()
     gc.disable()
     try:
-        model, res["init_wall"], res["init_cpu"], res["init_cycles"] = _timed(lambda: PowerGridModel(S.input_data))
-        if case["batch"] != "init":
-            out, res["calc_wall"], res["calc_cpu"], res["calc_cycles"] = _timed(
-                lambda: _calculate(model, case, S.update_data))
-            del out
+        if core:
+            with Logger(LoggerType.benchmark) as log:
+                model, res["init_wall"], res["init_cycles"] = _timed(lambda: PowerGridModel(S.input_data))
+                if case["batch"] != "init":
+                    out, res["calc_wall"], res["calc_cycles"] = _timed(
+                        lambda: _calculate(model, case, S.update_data))
+                    del out
+            parsed = _parse_benchmark_log(log.output)
+            res["init_core"] = parsed.get(CORE_INIT)
+            if case["batch"] != "init":
+                if S.update_data is not None:
+                    res["calc_core"] = parsed.get(CORE_BATCH)
+                else:  # single calculations do not log a per-thread total: sum the core phases
+                    phases = [parsed[k] for k in CORE_SINGLE_PHASES if k in parsed]
+                    res["calc_core"] = sum(phases) if phases else None
+        else:
+            model, res["init_wall"], res["init_cycles"] = _timed(lambda: PowerGridModel(S.input_data))
+            if case["batch"] != "init":
+                out, res["calc_wall"], res["calc_cycles"] = _timed(lambda: _calculate(model, case, S.update_data))
+                del out
     except Exception as e:  # noqa: BLE001 - a failing calculation is a result, not a crash
         res["error"] = f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
     finally:
@@ -159,25 +190,21 @@ def cmd_rep(_: dict) -> dict:
 
 
 def _parse_benchmark_log(text: str) -> dict:
-    """Benchmark logger output: lines '<event code>\\t<value>' (possibly with extra columns)."""
+    """Benchmark logger output: lines '<event code>\\t<value>'."""
     out: dict = {}
     for line in text.splitlines():
-        parts = line.replace(",", "\t").split("\t")
-        nums = []
-        for p in parts:
-            try:
-                nums.append(float(p.strip()))
-            except ValueError:
-                pass
-        if len(nums) >= 2 and float(nums[0]).is_integer():
-            out[str(int(nums[0]))] = nums[-1]
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        try:
+            code, value = int(parts[0].strip()), float(parts[-1].strip())
+        except ValueError:
+            continue
+        out[str(code)] = value
     return out
 
 
 def _run_logged(case: dict, update: dict | None):
-    if Logger is None:
-        model = PowerGridModel(S.input_data)
-        return _calculate(model, case, update), None, None
     with Logger(LoggerType.benchmark) as log:
         model = PowerGridModel(S.input_data)
         result = _calculate(model, case, update)
@@ -185,7 +212,7 @@ def _run_logged(case: dict, update: dict | None):
     return result, _parse_benchmark_log(text), text
 
 
-ITER_EVENTS = ("3253", "3252")  # iterative_pf_solver_max_num_iter, max_num_iter (SE)
+ITER_EVENTS = ("3253", "3252")  # iterative_pf_solver_max_num_iter, max_num_iter (SE); max over the batch
 
 
 def _max_iter(parsed: dict | None):
@@ -199,39 +226,51 @@ def _slice_update(update: dict, idx: int) -> dict:
     return {k: v[idx : idx + 1] for k, v in update.items()}
 
 
-def _summary(result: dict, scenario: int | None) -> dict:
+def _u(result: dict, scenario: int | None) -> np.ndarray:
     node = result[ComponentType.node]
     if scenario is not None and node.ndim == 2:
         node = node[scenario]
-    u = np.asarray(node["u_pu"], dtype=float)
-    return {"u_pu_head": np.round(u.ravel()[:48], 12).tolist(), "u_pu_mean": float(np.nanmean(u)),
-            "u_pu_min": float(np.nanmin(u))}
+    return np.asarray(node["u_pu"], dtype=float).ravel()
 
 
 def cmd_validate(msg: dict) -> dict:
-    """Untimed run with the benchmark logger: iteration counts (batch max and per sampled scenario),
-    per-phase core timings and a small numeric summary of the results."""
+    """Untimed apples-to-apples data for the orchestrator/analysis:
+
+    * ``max_iter``: max iteration count over the whole batch (benchmark logger, event 3252/3253);
+    * ``samples``: per-scenario iteration counts, each scenario run on its own. If the batch has at most
+      ``samples`` scenarios, ALL scenarios are checked; otherwise a seeded random sample (always incl. 0);
+    * ``summary``: u_pu of scenario 0 (first 48 values, mean, min) and per checked scenario the mean u_pu,
+      so the analysis can also compare result values between the variants (within a tolerance).
+    """
     case = S.case
     if case["batch"] == "init":
         return {"skipped": "init-only case"}
+    if Logger is None:
+        return {"error": "benchmark logger not available in this PGM version"}
     out: dict = {}
     try:
         result, parsed, raw = _run_logged(case, S.update_data)
         out["max_iter"] = _max_iter(parsed)
         out["phases"] = parsed
         out["raw_log_head"] = raw[:2000] if raw else None
-        out["summary"] = _summary(result, 0 if S.update_data is not None else None)
+        u0 = _u(result, 0 if S.update_data is not None else None)
+        out["summary"] = {"u_pu_head": u0[:48].tolist(), "u_pu_mean": float(np.nanmean(u0)),
+                          "u_pu_min": float(np.nanmin(u0))}
         del result
         samples = []
         if S.update_data is not None:
             batch = case["batch"]
-            n_samples = min(msg.get("samples", 8), batch)
-            rng = np.random.default_rng([case["seed"], batch, 99])
-            picks = sorted(set(rng.choice(batch, size=n_samples, replace=False).tolist()) | {0})
+            n_samples = int(msg.get("samples", 32))
+            if batch <= n_samples:
+                picks = list(range(batch))
+            else:
+                rng = np.random.default_rng([case["seed"], batch, 99])
+                picks = sorted(set(rng.choice(batch, size=n_samples - 1, replace=False).tolist()) | {0})
             for i in picks:
                 r, p, _ = _run_logged(case, _slice_update(S.update_data, i))
-                samples.append({"scenario": int(i), "iter": _max_iter(p), "u_pu_mean": _summary(r, 0)["u_pu_mean"]})
+                samples.append({"scenario": int(i), "iter": _max_iter(p), "u_pu_mean": float(np.nanmean(_u(r, 0)))})
         out["samples"] = samples
+        out["all_scenarios_checked"] = S.update_data is None or len(samples) == case["batch"]
     except Exception as e:  # noqa: BLE001
         out["error"] = f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
     return out
