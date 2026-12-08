@@ -63,11 +63,12 @@ class ReportJobs:
             return {**self.job, "state": "running" if rc is None else ("done" if rc == 0 else "failed"),
                     "exit_code": rc}
 
-    def start(self, campaign: str, metric: str) -> dict:
+    def start(self, campaign: str, metric: str, preliminary: bool = False) -> dict:
         with self.lock:
             if self._running():
                 raise HTTPException(409, f"a report job is already running: {self.job}")
-            wait = self.last_start.get((campaign, metric), 0) + REPORT_MIN_INTERVAL_S - time.time()
+            key = (campaign, metric, preliminary)
+            wait = self.last_start.get(key, 0) + REPORT_MIN_INTERVAL_S - time.time()
             if wait > 0:
                 raise HTTPException(429, f"report for {campaign!r} ({metric}) was requested less than "
                                          f"{REPORT_MIN_INTERVAL_S // 60} min ago; retry in {wait:.0f} s",
@@ -79,7 +80,7 @@ class ReportJobs:
             with log.open("w", encoding="utf-8") as fh:
                 self.proc = subprocess.Popen(
                     [sys.executable, "-c", "from pgmbench.cli import main; main()", "report", campaign,
-                     "--metric", metric], stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                     "--metric", metric] + (["--preliminary"] if preliminary else []), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                     cwd=str(paths.ROOT), creationflags=flags)
             try:  # off the benchmark core right away (the CLI also does this itself once imported)
                 _, others = sysinfo.pick_benchmark_cpu()
@@ -87,10 +88,10 @@ class ReportJobs:
                     psutil.Process(self.proc.pid).cpu_affinity(others)
             except (psutil.Error, OSError):
                 pass
-            self.last_start[(campaign, metric)] = time.time()
-            self.job = {"campaign": campaign, "metric": metric, "pid": self.proc.pid,
+            self.last_start[key] = time.time()
+            self.job = {"campaign": campaign, "metric": metric, "preliminary": preliminary, "pid": self.proc.pid,
                         "started_at": dt.datetime.now().isoformat(timespec="seconds"), "log": str(log),
-                        "url": _report_url(campaign, metric)}
+                        "url": _report_url(campaign, metric, preliminary)}
             return {**self.job, "state": "running"}
 
 
@@ -104,12 +105,13 @@ def _campaign_dir(campaign: str):
     return d
 
 
-def _report_file(campaign: str, metric: str):
-    return _campaign_dir(campaign) / ("report.html" if metric == "wall" else f"report-{metric}.html")
+def _report_file(campaign: str, metric: str, preliminary: bool = False):
+    suffix = ("" if metric == "wall" else f"-{metric}") + ("-prelim" if preliminary else "")
+    return _campaign_dir(campaign) / f"report{suffix}.html"
 
 
-def _report_url(campaign: str, metric: str) -> str:
-    return f"/report/{campaign}" + ("" if metric == "wall" else f"?metric={metric}")
+def _report_url(campaign: str, metric: str, preliminary: bool = False) -> str:
+    return f"/report/{campaign}?metric={metric}" + ("&preliminary=true" if preliminary else "")
 
 
 class StartRequest(BaseModel):
@@ -206,8 +208,8 @@ def plan_info(plan: str) -> dict:
 
 
 @app.get("/report/{campaign}", summary="Latest generated analysis report (refresh: POST /report/{campaign}/refresh)")
-def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall"):
-    f = _report_file(campaign, metric)
+def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", preliminary: bool = False):
+    f = _report_file(campaign, metric, preliminary)
     if not f.exists():
         raise HTTPException(404, f"no {metric} report for {campaign!r} yet: POST /report/{campaign}/refresh"
                                  f"?metric={metric}, or run: uv run pgmbench report {campaign} --metric {metric}")
@@ -216,7 +218,8 @@ def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall"):
 
 
 @app.post("/report/{campaign}/refresh", summary="Generate a fresh report in a low-priority background process")
-def report_refresh(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", redirect: bool = False):
+def report_refresh(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", preliminary: bool = False,
+                   redirect: bool = False):
     """Starts `pgmbench report <campaign> --metric <metric>` as a separate process: below-normal priority, off
     the benchmark core, read-only on the database. Takes seconds to a minute depending on the amount of data.
     The measurements see at most a little extra noise (shared cache / memory bandwidth), equally for both
@@ -224,7 +227,7 @@ def report_refresh(campaign: str, metric: Literal["wall", "cycles", "core"] = "w
     Poll GET /report-job, then open its url."""
     _campaign_dir(campaign)
     try:
-        job = reports.start(campaign, metric)
+        job = reports.start(campaign, metric, preliminary)
     except HTTPException:
         if redirect:  # from the progress page: go back, the page shows the job state
             return RedirectResponse("/", status_code=303)
@@ -238,7 +241,8 @@ def report_job() -> dict:
     if s.get("state") in ("done", "failed"):
         try:
             s["generated"] = dt.datetime.fromtimestamp(
-                _report_file(s["campaign"], s["metric"]).stat().st_mtime).isoformat(timespec="seconds")
+                _report_file(s["campaign"], s["metric"], s.get("preliminary", False)).stat().st_mtime
+            ).isoformat(timespec="seconds")
         except (OSError, HTTPException):
             pass
     return s

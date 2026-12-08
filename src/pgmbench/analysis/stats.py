@@ -62,6 +62,13 @@ class Settings:
     noise_sched_frac: float = 0.9
     noise_min_rep_s: float = 0.02
     drop_noisy: bool = True
+    # preliminary: cases enter aggregates, models and plots from 1 trial on (per-case tests still need
+    # MIN_TRIALS). Descriptive only, written to report-prelim*.html.
+    preliminary: bool = False
+
+    @property
+    def plot_min_trials(self) -> int:
+        return 1 if self.preliminary else MIN_TRIALS
 
     @property
     def column(self) -> str:
@@ -171,9 +178,15 @@ def case_table(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
     for cid, g in tr.groupby("case_id"):
         res = summarize(g["log_ratio"].to_numpy(), s)
         res["trials"] = len(g)
-        res["low_n"] = len(g) < MIN_TRIALS
+        res["low_n"] = len(g) < MIN_TRIALS  # per-case hypothesis tests
+        res["in_plots"] = len(g) >= s.plot_min_trials  # aggregates, models, plots
         rows.append({"case_id": cid, **res})
     ct = pd.DataFrame(rows)
+    # with only single-trial cases summarize() returns no spread statistics: keep the schema stable anyway
+    for col in ("ratio", "median_ratio", "sd_pct", "ci90_lo", "ci90_hi", "ci95_lo", "ci95_hi", "p_regression",
+                "p_improvement", "p_equivalence"):
+        if col not in ct:
+            ct[col] = np.nan
     if ct.empty:
         return ct, tr, reps
     dims = ["calc", "method", "symmetric", "topology", "n_nodes", "batch", "scenarios", "threading", "load_scale",
@@ -213,7 +226,8 @@ def usable(ct: pd.DataFrame) -> pd.DataFrame:
     """Cases that may enter comparisons: comparable and trial-level."""
     if ct.empty:
         return ct
-    return ct[(ct["comparability"] == "comparable") & ~ct["low_n"] & ct["ratio"].notna()]
+    gate = ct["in_plots"] if "in_plots" in ct else ~ct["low_n"]
+    return ct[(ct["comparability"] == "comparable") & gate & ct["ratio"].notna()]
 
 
 def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:

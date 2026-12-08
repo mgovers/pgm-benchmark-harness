@@ -128,7 +128,7 @@ def fig_verdicts(ct: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def fig_box(ct: pd.DataFrame, dim: str, margin: float) -> go.Figure:
+def fig_box(ct: pd.DataFrame, dim: str, margin: float, min_trials: int = stats.MIN_TRIALS) -> go.Figure:
     """Box (distribution over cases) + every case as a point (hover = case details). Trial-level comparable
     calculation cases only."""
     c = stats.usable(ct)
@@ -155,7 +155,7 @@ def fig_box(ct: pd.DataFrame, dim: str, margin: float) -> go.Figure:
     for y in (-100 * margin, 0, 100 * margin):
         fig.add_hline(y=y, line={"dash": "dot" if y else "solid", "color": "#555", "width": 1})
     fig.update_layout(boxmode="group", title=f"Runtime change branch vs main by {dim}<br><sup>points = cases with ≥ "
-                      f"{stats.MIN_TRIALS} trials; dotted = ±{100 * margin:g}% margin; < 0 = branch faster</sup>",
+                      f"{min_trials} trial{'s' if min_trials != 1 else ''}; dotted = ±{100 * margin:g}% margin; < 0 = branch faster</sup>",
                       yaxis_title="% change (geometric mean over trials)", height=440,
                       xaxis={"categoryorder": "array", "categoryarray": order, "type": "category"})
     return fig
@@ -189,7 +189,7 @@ def fig_ratio_vs_work(ct: pd.DataFrame, margin: float) -> go.Figure:
     return fig
 
 
-def fig_forest(ct: pd.DataFrame, sym: bool, margin: float) -> go.Figure:
+def fig_forest(ct: pd.DataFrame, sym: bool, margin: float, min_trials: int = stats.MIN_TRIALS) -> go.Figure:
     c = stats.usable(ct)
     c = c[c["symmetric"] == sym].sort_values("ratio").copy()
     c["pct"] = PCT(c["ratio"])
@@ -202,7 +202,7 @@ def fig_forest(ct: pd.DataFrame, sym: bool, margin: float) -> go.Figure:
         hovertemplate="%{y}<br>%{x:.2f}%<br>%{customdata[0]} (trials=%{customdata[1]})<extra></extra>"))
     for x in (-100 * margin, 0, 100 * margin):
         fig.add_vline(x=x, line={"dash": "dot" if x else "solid", "color": "#555", "width": 1})
-    fig.update_layout(title=f"Forest plot, {'symmetric' if sym else 'asymmetric'} cases (≥ {stats.MIN_TRIALS} trials):"
+    fig.update_layout(title=f"Forest plot, {'symmetric' if sym else 'asymmetric'} cases (≥ {min_trials} trial{'s' if min_trials != 1 else ''}):"
                             " % change with 90% CI, colour = verdict", height=max(300, 11 * len(c) + 140),
                       yaxis={"tickfont": {"size": 8}}, xaxis_title="% change (branch vs main)", margin={"l": 340})
     return fig
@@ -349,17 +349,27 @@ def significance_section(camp: Campaign, ct: pd.DataFrame, dims: pd.DataFrame, s
     comparable = measured[measured["comparability"] == "comparable"]
     tested = comparable[~comparable["low_n"]]
     n_cases = len(camp.cases)
+    plotted = stats.usable(ct) if len(ct) else ct
     tdist = measured["trials"].value_counts().sort_index() if len(measured) else pd.Series(dtype=int)
     tdist_txt = ", ".join(f"{int(k)} trial{'s' if k != 1 else ''}: {int(v)}" for k, v in tdist.items()) or "none"
     out.append(f"<p><b>{len(tested)}</b> of {n_cases} cases are tested (comparable and ≥ {stats.MIN_TRIALS} trials; "
                f"one trial per case per pass). Measured cases by trials so far: {tdist_txt}. "
                f"{len(measured) - len(comparable)} measured cases are not comparable (iteration / result mismatch, "
                "error) and are reported separately.</p>")
-    if tested.empty:
+    if tested.empty and not s.preliminary:
         out.append(f"<p class=warn>No case has {stats.MIN_TRIALS} trials yet, so no hypothesis can be tested: "
                    f"verdicts appear after pass {stats.MIN_TRIALS}. The figures further down that need trial-level "
-                   "data stay empty until then.</p>")
+                   "data stay empty until then. For descriptive plots from the single trials so far, generate the "
+                   "preliminary report: <code>uv run pgmbench report &lt;campaign&gt; --preliminary</code>.</p>")
         return "".join(out)
+    if s.preliminary:
+        out.append(f"<p class=warn><b>Preliminary report</b>: {len(plotted)} comparable cases with ≥ 1 trial enter "
+                   "the aggregates, models and plots, most with a single trial. Per-case verdicts still need "
+                   f"{stats.MIN_TRIALS} trials. The per-dimension tests below use cases as units, so they are "
+                   "computable, but single-trial cases are noisy (on sub-millisecond grids about ±10%) and the "
+                   "first pass covers the cheap cases first: treat everything here as descriptive, not as a "
+                   "decision.</p>")
+        tested = plotted
 
     out.append(f"<h3>Headline: symmetric vs asymmetric, per calculation type</h3><p class=small>Cases as units: "
                f"the change is the geometric mean over the tested cases of the row, with its 90% CI across cases. "
@@ -407,7 +417,7 @@ details{margin:0.5em 0}summary{cursor:pointer;font-weight:600}"""
 
 def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> Path:
     camp = load(campaign)
-    suffix = "" if s.metric == "wall" else f"-{s.metric}"
+    suffix = ("" if s.metric == "wall" else f"-{s.metric}") + ("-prelim" if s.preliminary else "")
     out_dir = paths.RESULTS / campaign / f"analysis{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out or (paths.RESULTS / campaign / f"report{suffix}.html")
@@ -420,7 +430,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                              for v, b in builds.items())
     gen = dt.datetime.now().isoformat(timespec="seconds")
     n_trials = int((camp.trials["status"] == "complete").sum()) if len(camp.trials) else 0
-    parts.append(f"<h1>pgmbench report: {html.escape(campaign)}</h1><p class=small>generated {gen} &middot; plan "
+    parts.append(f"<h1>pgmbench report: {html.escape(campaign)}{' (PRELIMINARY)' if s.preliminary else ''}</h1><p class=small>generated {gen} &middot; plan "
                  f"<b>{html.escape(str(camp.meta.get('plan', {}).get('plan', {}).get('name')))}</b> &middot; {btxt}"
                  f"<br>metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; margin ±{100 * s.margin:g}% &middot; "
                  f"FDR {100 * s.alpha:g}% (BH) &middot; noisy reps {'dropped' if s.drop_noisy else 'kept'}</p>")
@@ -502,7 +512,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
         if len(usable):
             parts.append("<h2>Distributions per dimension</h2>")
             for dim in ("method", "topology", "n_nodes", "batch", "load_scale"):
-                parts.append(_fig_html(fig_box(ct, dim, s.margin), first))
+                parts.append(_fig_html(fig_box(ct, dim, s.margin, s.plot_min_trials), first))
             parts.append(_fig_html(fig_ratio_vs_work(ct, s.margin), first))
 
             eff = stats.effects_model(ct)
@@ -514,7 +524,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             eff.to_csv(out_dir / "effects.csv", index=False)
 
             parts.append("<h2>Scaling</h2>")
-            trn = scaling.trend(tr, ct[~ct["low_n"]])
+            trn = scaling.trend(tr, stats.usable(ct))
             parts.append("<h3>Effect-size trend per configuration</h3><p class=small>Regression of per-trial "
                          "log-ratios on log10(n_nodes) and log10(scenarios), standard errors clustered by case. "
                          "Slopes: % change of the branch/main ratio per decade. Interpolation only.</p>")
@@ -535,7 +545,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
 
             parts.append("<h2>Per-case results</h2>")
             for sym in (False, True):
-                parts.append(_fig_html(fig_forest(ct, sym, s.margin), first))
+                parts.append(_fig_html(fig_forest(ct, sym, s.margin, s.plot_min_trials), first))
 
         tested = usable.copy()
         if len(tested):

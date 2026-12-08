@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> None:
     p_rep.add_argument("--margin", type=float, default=0.02, help="equivalence margin (0.02 = +-2%%)")
     p_rep.add_argument("--keep-noisy", action="store_true", help="do not drop reps flagged as noisy")
     p_rep.add_argument("--watch", type=float, metavar="MIN", help="regenerate every MIN minutes until Ctrl+C")
+    p_rep.add_argument("--preliminary", action="store_true",
+                       help="descriptive report from 1 trial per case on (report-prelim*.html); per-case verdicts "
+                            "still need 3 trials")
 
     args = parser.parse_args(argv)
 
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> None:
         from pgmbench.analysis.cli import run_report
 
         run_report(args.campaign, metric=args.metric, margin=args.margin, keep_noisy=args.keep_noisy,
-                   watch=args.watch)
+                   watch=args.watch, preliminary=args.preliminary)
 
 
 if __name__ == "__main__":

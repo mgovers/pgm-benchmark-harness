@@ -229,6 +229,12 @@ from the progress page) and CSVs in `results/<campaign>/analysis/` (`cases`, `di
 are written to `report-<metric>.html` / `analysis-<metric>/` and served at
 `/report/<campaign>?metric=<metric>`), `--margin 0.01` (equivalence margin δ), `--keep-noisy`. A/A campaigns also get `aa_summary.csv`.
 
+Before 3 passes are done, `uv run pgmbench report <campaign> --preliminary` (or `?preliminary=true` on the
+report endpoints) writes `report[-<metric>]-prelim.html`: every comparable case with at least 1 trial enters the
+aggregates, per-dimension tests (cases as units), effects model, scaling trend and plots, marked PRELIMINARY.
+Per-case verdicts still need 3 trials. Pass 1 runs cheapest first, so large grids are underrepresented until it
+completes.
+
 The report opens with a **significance summary** (in intermediate and final reports alike):
 
 * readiness: how many cases are tested (comparable, ≥ 3 trials) and how many trials the measured cases have;
