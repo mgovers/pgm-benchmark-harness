@@ -443,8 +443,10 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     first_det = [True]
     details = out.with_name(out.stem + "-details.html")
     builds = camp.meta.get("builds", {})
-    btxt = " &middot; ".join(f"{v}: <code>{b.get('sha', '')[:10]}</code> {html.escape(b.get('subject', ''))}"
-                             for v, b in builds.items())
+    btxt = " &middot; ".join(
+        f"{v}{' = <b>' + html.escape(b['env']) + '</b>' if b.get('env') and b.get('env') != v else ''} "
+        f"[{html.escape(b.get('toolchain', 'msvc'))}]: <code>{b.get('sha', '')[:10]}</code> "
+        f"{html.escape(b.get('subject', ''))}" for v, b in builds.items())
     gen = dt.datetime.now().isoformat(timespec="seconds")
     n_trials = int((camp.trials["status"] == "complete").sum()) if len(camp.trials) else 0
     parts.append(f"<h1>pgmbench report: {html.escape(campaign)}{' (PRELIMINARY)' if s.preliminary else ''}</h1><p class=small>generated {gen} &middot; plan "
@@ -453,10 +455,22 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                  f"FDR {100 * s.alpha:g}% (BH) &middot; noisy reps {'dropped' if s.drop_noisy else 'kept'}</p>")
     is_aa = bool(camp.meta.get("plan", {}).get("plan", {}).get("aa", False))
     if is_aa:
-        parts.append("<p class=warn><b>A/A control campaign</b>: both slots ran the <b>main</b> build (separate "
-                     "processes; the second slot uses envs/main-aa, a byte-identical file copy). There is no true difference: every regression / improvement verdict "
+        parts.append("<p class=warn><b>A/A control campaign</b>: both slots ran the <b>baseline</b> build (separate "
+                     "processes; the second slot uses a byte-identical file copy of its env). There is no true difference: every regression / improvement verdict "
                      "below is a false discovery, and the CI widths show the resolution of this setup. 'branch' "
                      "means the second slot.</p>")
+    platforms = {b.get("platform", "windows") for b in builds.values()}
+    if len(platforms) > 1:
+        parts.append("<p class=warn><b>Cross-platform pairing</b> (Windows vs WSL): verdicts are <b>biased</b> by "
+                     "placement, not only noisier: the Windows slot runs on a chosen P-core at HIGH priority, the WSL "
+                     "slot on a virtual CPU that Hyper-V may run on any host core (E-core, core 0) at normal priority; "
+                     "OS and Python runtime differ too. Read wall-time differences as indicative only; the "
+                     "<i>cycles</i> metric is not comparable (TSC cycles vs CPU ns).</p>")
+    elif platforms == {"wsl"}:
+        parts.append("<p class=small>Both slots run inside WSL2: pinned to one virtual CPU (taskset) at normal "
+                     "priority; Hyper-V may move that vCPU between host cores, so expect more noise than on Windows. "
+                     "<i>cycles</i> = process CPU time in ns. The noise screen is ineffective here: guest CPU time "
+                     "keeps counting while Hyper-V deschedules the vCPU, so host-side preemption is not flagged.</p>")
     if camp.meta.get("harness") is None:
         parts.append("<p class=warn>This campaign was recorded by an older harness version (no worker code "
                      "fingerprint). Its SE inputs had a wrong source-sensor sign and its light topology differed.</p>")

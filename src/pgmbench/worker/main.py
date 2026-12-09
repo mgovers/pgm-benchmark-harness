@@ -90,7 +90,9 @@ def _calculate(model: PowerGridModel, case: dict, update: dict | None):
 def cmd_hello(_: dict) -> dict:
     return {"pgm_version": pgm.__version__, "numpy_version": np.__version__, "pid": os.getpid(),
             "python": sys.version.split()[0], "executable": sys.executable, "prefix": sys.prefix,
-            "pgm_file": pgm.__file__, "has_logger": Logger is not None,
+            "pgm_file": pgm.__file__, "has_logger": Logger is not None, "platform": sys.platform,
+            "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+            "cycles_unit": "tsc" if sys.platform == "win32" else "ns",
             "worker_files": {f: gridgen.file_hash(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))
                              for f in ("main.py", "gridgen.py")}}
 
@@ -134,9 +136,11 @@ if sys.platform == "win32":
         cycles / (wall x TSC rate) estimates the fraction of the wall time the process was scheduled."""
         _k32.QueryProcessCycleTime(_hproc, ctypes.byref(_cyc))
         return _cyc.value
-else:  # pragma: no cover
-    def _cycles() -> int | None:
-        return None
+else:
+    def _cycles() -> int:
+        """Linux (WSL): CPU time of this process in nanoseconds. Not comparable to Windows TSC cycles in
+        absolute terms; the analysis estimates the rate per variant, so the scheduled fraction still works."""
+        return time.process_time_ns()
 
 
 def _timed(fn):

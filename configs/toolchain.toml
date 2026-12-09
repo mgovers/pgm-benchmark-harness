@@ -1,0 +1,22 @@
+# Short preliminary comparison for another toolchain / commit pairing (about 15-25 min for 3 passes):
+# all methods, topologies and symmetries on 100 / 1k / 10k-node grids, single calculation and small batches.
+#   uv run pgmbench serve --start gcc-1 --plan toolchain --baseline main-gcc --candidate branch-gcc --exit-when-done
+[plan]
+name = "toolchain"
+reps = 3
+core_reps = 3
+warmup = 1
+passes = 3
+cooldown_s = 0.1
+max_rep_seconds = 10
+cost_budget = 3e5
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true, false]
+topology = ["radial", "light", "heavy"]
+n_nodes = [100, 1000, 10000]
+batch = ["single", 10, 100]
+threading = [-1]
+load_scale = [1.0]
+output = ["node"]

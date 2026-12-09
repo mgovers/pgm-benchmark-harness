@@ -81,6 +81,48 @@ and an *A/A false discoveries and resolution* table: the share of cases with a s
 each one-sided family at 5%, so expect at most about 10%, typically far less) and the median 90% CI half-width,
 i.e. the effect size this design can resolve per case with the number of trials collected.
 
+### Other toolchains and commits (variants)
+
+A **variant** is `name -> (git ref, toolchain)`, defined in `configs/variants.toml` (or ad hoc with
+`--define name=ref@toolchain`). A campaign compares a **baseline** variant (slot `main`) with a **candidate**
+(slot `branch`); the defaults are the MSVC builds `main` and `branch`, so existing campaigns are unchanged.
+
+| toolchain | where | compiler | pinning / priority | `cycles` metric |
+|---|---|---|---|---|
+| `msvc` | Windows | cl.exe (vcvars64): production | benchmark LP, HIGH | TSC reference cycles |
+| `clang-cl` | Windows | VS LLVM clang-cl, MSVC headers/libs/linker | benchmark LP, HIGH | TSC reference cycles |
+| `wsl-gcc` | WSL2 (Ubuntu) | Homebrew gcc-16 / g++-16 | `taskset` to the same *virtual* CPU, normal priority | process CPU ns |
+| `wsl-clang` | WSL2 (Ubuntu) | Homebrew llvm clang / clang++ | as wsl-gcc | process CPU ns |
+
+Per variant, `cc = "..."` / `cxx = "..."` (absolute WSL paths) override the WSL compiler. The build checks CMake's
+own *CXX compiler identification* (and, in WSL, the compiler path) in the log, for every toolchain. All envs get
+the numpy release pinned as `numpy = "..."` in `variants.toml`.
+
+```powershell
+uv run pgmbench variants                                   # configured variants and their build state
+uv run pgmbench build main-gcc branch-gcc                  # WSL builds live in ~/pgmbench inside WSL
+uv run pgmbench build main-clangcl branch-clangcl --low-impact   # Windows builds at idle priority, off the benchmark core
+uv run pgmbench build --define old=1a2b3c4@msvc            # any commit / branch / tag
+uv run pgmbench serve --start gcc-1 --plan smoke --baseline main-gcc --candidate branch-gcc --exit-when-done
+uv run pgmbench serve --start msvc-vs-old --plan smoke --baseline old --candidate main --exit-when-done
+```
+
+(`"baseline"` / `"candidate"` in `POST /start`, or in the plan's `[plan]` table.) The pairing is frozen into the
+campaign. Every variant env uses the numpy version of `envs/main`. Remarks:
+
+* WSL workers run as `wsl.exe --exec taskset -c <cpu> ~/pgmbench/envs/<variant>/bin/python ...`. Hyper-V may
+  move that virtual CPU between host cores and the VM has its own scheduler, so WSL campaigns are noisier;
+  WSL-vs-WSL pairs are still interleaved and paired exactly like Windows pairs. Build WSL variants while no
+  campaign runs (`--low-impact` refuses them: the VM cannot be kept off the benchmark core).
+* The noise screen does not work in WSL: guest CPU time keeps counting while Hyper-V deschedules the vCPU.
+* Cross-platform pairs (e.g. `main` vs `main-gcc`) are allowed, but their verdicts are **biased by placement**
+  (Windows: chosen P-core at HIGH priority; WSL: a vCPU on any host core at normal priority) and OS/runtime
+  differences; the report says so, and the `cycles` metric is not comparable there.
+* `build` refuses to replace a variant env that a running campaign uses (`results/.active.json`).
+* Worker-code changes that provably do not change the measurement can be whitelisted in
+  `runner.EQUIVALENT_HARNESS` so older campaigns stay resumable (used once: the WSL additions).
+* A/A control (`--aa`) is supported for Windows baselines (`<baseline>-aa` env).
+
 ## What is measured
 
 Search space per case: `calc` (pf / se / sc) x `method` (pf: newton_raphson, iterative_current, linear,

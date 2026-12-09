@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import uuid
 import os
 import queue
 import random
@@ -33,7 +34,8 @@ from pathlib import Path
 import psutil
 
 from pgmbench import paths, sysinfo
-from pgmbench.build import AA_ENV, ensure_aa_env, load_build_infos
+from pgmbench.build import (ACTIVE_FILE, aa_env_name, check_variant_name, ensure_aa_env, load_build_infos,
+                            to_wsl_path, wsl_distro)
 from pgmbench.plan import Plan, dominates, expand, load_plan, pass_order, plan_from_raw
 from pgmbench.store import SCHEMA_VERSION, Store, now
 
@@ -53,6 +55,22 @@ class Cancelled(RuntimeError):
     pass
 
 
+# Worker-code hashes recorded by earlier campaigns that measure *identically* to the current code, so those
+# campaigns can still be resumed apples-to-apples: current hash -> accepted older hashes.
+#   main.py f0cecfa8ba12ae8f -> current: only added the non-Windows _cycles() branch and extra hello fields
+#   (platform, affinity, cycles_unit); the Windows input generation and timing path are unchanged.
+EQUIVALENT_HARNESS: dict[str, dict[str, set[str]]] = {"main.py": {"374e88d49eaa66b9": {"f0cecfa8ba12ae8f"}}}
+
+
+def harness_equivalent(stored: dict | None, current: dict) -> bool:
+    if stored is None or stored == current:
+        return True
+    if set(stored) != set(current):
+        return False
+    return all(stored[f] == current[f] or stored[f] in EQUIVALENT_HARNESS.get(f, {}).get(current[f], set())
+               for f in current)
+
+
 def harness_fingerprint() -> dict:
     """Hashes of the code that determines the inputs and the measurement (worker side)."""
     out = {}
@@ -69,13 +87,27 @@ def _worker_env() -> dict:
 
 
 class Worker:
+    """One benchmark process. Windows variants: the env's python.exe, pinned to ``bench_cpu`` at HIGH
+    priority. WSL variants: ``wsl.exe --exec taskset -c <cpu> <env>/bin/python`` inside the WSL VM, pinned to
+    that *virtual* CPU (Hyper-V may run a vCPU on any host core) at normal priority. ``self.pid`` is a Linux
+    pid for WSL workers and must never be passed to psutil (it would address an unrelated Windows process)."""
+
     def __init__(self, variant: str, bench_cpu: int | None, env: str | None = None):
         self.variant = variant  # measurement slot (main / branch)
-        self.env = env or variant  # build whose venv runs in this slot (A/A: main in both)
+        self.env = env or variant  # build whose venv runs in this slot (A/A: the baseline in both)
         self.bench_cpu = bench_cpu
+        self.info = load_build_infos([self.env])[self.env]
+        self.wsl = self.info["platform"] == "wsl"
+        # unique tag on the Linux command line: lets kill() find the process even before hello reported its pid
+        self.tag = f"pgmbench-worker-{uuid.uuid4().hex}"
+        if self.wsl:
+            pin = ["taskset", "-c", str(bench_cpu)] if bench_cpu is not None else []
+            cmd = ["wsl.exe", "-d", self.info.get("wsl_distro", wsl_distro()), "--cd", "/", "--exec", *pin,
+                   self.info["python_path"], "-u", "-I", to_wsl_path(paths.WORKER_MAIN), self.tag]
+        else:
+            cmd = [str(paths.env_python(self.env)), "-u", "-I", str(paths.WORKER_MAIN)]
         self.proc = subprocess.Popen(
-            [str(paths.env_python(self.env)), "-u", "-I", str(paths.WORKER_MAIN)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
             cwd=str(paths.ROOT), env=_worker_env(),
         )
         self.q: queue.Queue = queue.Queue()
@@ -99,11 +131,26 @@ class Worker:
 
     def hello(self) -> dict:
         h = self.call({"cmd": "hello"}, timeout=120)
+        self.pid = h["pid"]
+        if self.wsl:
+            root = self.info["env_root"].rstrip("/") + "/"
+            if not h["pgm_file"].startswith(root) or h.get("platform") != "linux":
+                raise WorkerError(f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, "
+                                  f"not from {root}")
+            try:  # the wsl.exe relay itself: keep it off the other cores' way is not needed, but HIGH is harmless
+                sysinfo.place_worker(self.proc.pid, None)
+            except (psutil.Error, OSError):
+                pass
+            aff = h.get("affinity")
+            ok = self.bench_cpu is None or aff == [self.bench_cpu]
+            h["placement"] = {"ok": ok, "affinity": aff, "priority": "normal (wsl)", "wsl": True}
+            if not ok:
+                raise WorkerError(f"{self.variant} WSL worker placement failed: {h['placement']}")
+            return h
         expected = (paths.ENVS / self.env).resolve()
         if expected not in Path(h["pgm_file"]).resolve().parents:
             raise WorkerError(f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, "
                               f"not from {expected}")
-        self.pid = h["pid"]
         # place the launcher and the real interpreter (different pids for a venv launcher)
         for pid in {self.proc.pid, self.pid}:
             sysinfo.place_worker(pid, self.bench_cpu)
@@ -131,7 +178,13 @@ class Worker:
         return r
 
     def kill(self):
-        for pid in {self.pid, self.proc.pid} - {None}:
+        if self.wsl and self.proc.poll() is None:  # Linux process: kill it inside WSL by its tag, never via psutil
+            try:
+                subprocess.run(["wsl.exe", "-d", self.info.get("wsl_distro", wsl_distro()), "--exec", "pkill",
+                                "-9", "-f", self.tag], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for pid in ({self.proc.pid} if self.wsl else {self.pid, self.proc.pid}) - {None}:
             try:
                 psutil.Process(pid).kill()
             except (psutil.Error, OSError):
@@ -166,6 +219,7 @@ class Runner:
         self.workers: dict[str, Worker] = {}
         self._status: dict = {"state": "idle"}
         self._token = 0  # identifies the current run (stale watchdogs must not act on a newer run)
+        self._harness: dict | None = None  # worker-code hashes at the start of the current run
 
     # ------------------------------------------------------------------ control
     def status(self) -> dict:
@@ -183,14 +237,16 @@ class Runner:
         return self.thread is not None and self.thread.is_alive()
 
     def start(self, campaign: str, plan_name: str | None, stop_at: str | None, passes: int | None = None,
-              allow_rebuilt: bool = False, aa: bool | None = None) -> dict:
+              allow_rebuilt: bool = False, aa: bool | None = None, baseline: str | None = None,
+              candidate: str | None = None) -> dict:
         with self.start_lock:  # two quick /start calls must not start two runner threads
-            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa)
+            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline, candidate)
 
-    def _start(self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa) -> dict:
+    def _start(self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline=None, candidate=None) -> dict:
         if self.running():
             raise RuntimeError("a campaign is already running; stop it first")
-        store, plan, cases = self._open_campaign(campaign, plan_name, allow_rebuilt, aa)  # errors -> caller
+        store, plan, cases = self._open_campaign(campaign, plan_name, allow_rebuilt, aa, baseline,
+                                                 candidate)  # errors -> caller
         try:  # explicit stop_at wins; otherwise the plan's pre-configured one (if any)
             stop_dt = sysinfo.parse_stop_at(stop_at or plan.stop_at)
         except ValueError:
@@ -219,7 +275,8 @@ class Runner:
 
     # ------------------------------------------------------------------ campaign setup
     def _open_campaign(self, campaign: str, plan_name: str | None, allow_rebuilt: bool,
-                       aa: bool | None = None) -> tuple[Store, Plan, list[dict]]:
+                       aa: bool | None = None, baseline: str | None = None,
+                       candidate: str | None = None) -> tuple[Store, Plan, list[dict]]:
         db_path = paths.RESULTS / campaign / "results.sqlite"
         if not db_path.exists():  # validate before creating anything on disk
             if not plan_name:
@@ -228,18 +285,32 @@ class Runner:
             if aa is not None:  # --aa / "aa": true overrides the plan file, frozen into the campaign
                 new_plan.aa = aa
                 new_plan.raw.setdefault("plan", {})["aa"] = aa
+            for key, val in (("baseline", baseline), ("candidate", candidate)):
+                if val is not None:  # --baseline/--candidate override the plan file, frozen likewise
+                    setattr(new_plan, key, val)
+                    new_plan.raw.setdefault("plan", {})[key] = val
+            if new_plan.aa and candidate is not None:
+                raise ValueError("an A/A campaign runs the baseline in both slots: do not also give a candidate")
+            if new_plan.baseline == new_plan.candidate and not new_plan.aa:
+                raise ValueError("baseline and candidate are the same variant: use aa for an A/A control")
+            busy_check(new_plan)
             slot_envs = new_plan.slot_envs
             if new_plan.aa:
-                ensure_aa_env()
+                ensure_aa_env(new_plan.baseline)
         else:
             peek = Store(db_path, read_only=True)
             try:
                 stored = peek.get_meta("plan")
             finally:
                 peek.close()
-            slot_envs = plan_from_raw(stored).slot_envs if stored else Plan(name="?").slot_envs
-            if slot_envs["branch"] == AA_ENV:
-                ensure_aa_env()
+            stored_plan_obj = plan_from_raw(stored) if stored else Plan(name="?")
+            slot_envs = stored_plan_obj.slot_envs
+            if stored_plan_obj.aa:
+                ensure_aa_env(stored_plan_obj.baseline)
+            if baseline is not None and baseline != stored_plan_obj.baseline or \
+                    candidate is not None and candidate != stored_plan_obj.candidate:
+                raise ValueError(f"campaign {campaign!r} compares {stored_plan_obj.baseline} vs "
+                                 f"{stored_plan_obj.candidate}; the pairing cannot change on resume")
         builds = {slot: info | {"env": env} for slot, (env, info) in
                   zip(VARIANTS, ((e, load_build_infos([e])[e]) for e in (slot_envs[v] for v in VARIANTS)))}
         build_key = {v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]}  # env follows from the frozen plan
@@ -268,7 +339,7 @@ class Runner:
                 problems = []
                 if store.get_meta("build_key") != build_key:
                     problems.append(f"wheels differ: {store.get_meta('build_key')} != {build_key}")
-                if store.get_meta("harness") not in (None, harness):
+                if not harness_equivalent(store.get_meta("harness"), harness):
                     problems.append(f"worker/generator code differs: {store.get_meta('harness')} != {harness}")
                 if problems and not allow_rebuilt:
                     raise ValueError(f"campaign {campaign!r} cannot be resumed apples-to-apples: "
@@ -308,6 +379,11 @@ class Runner:
             try:
                 self.workers = {v: Worker(v, bench_cpu, slot_envs[v]) for v in VARIANTS}
                 hello = {v: w.hello() for v, w in self.workers.items()}
+                current = harness_fingerprint()  # also on every respawn: the code on disk may have changed
+                if any(h["worker_files"] != current for h in hello.values()) or \
+                        any(h["worker_files"] != self._harness for h in hello.values()):
+                    raise RuntimeError(f"worker code changed since the run started: "
+                                       f"{[h['worker_files'] for h in hello.values()]} != {self._harness}")
                 if hello["main"]["numpy_version"] != hello["branch"]["numpy_version"]:
                     raise RuntimeError(f"numpy differs between variant envs: {hello}")
                 return hello
@@ -340,11 +416,12 @@ class Runner:
         host = sysinfo.host_info()
         session = store.start_session(stop_dt.isoformat() if stop_dt else None, host, bench_cpu)
         reason = "error"
+        self._harness = harness_fingerprint()
+        _write_active(plan.slot_envs)
         try:
             hello = self._spawn(bench_cpu, plan.slot_envs)
-            if {v: h["worker_files"] for v, h in hello.items()} != {v: harness_fingerprint() for v in VARIANTS}:
-                raise RuntimeError("worker code changed while starting")
-            self._set(state="running", campaign=campaign, plan=plan.name, aa=plan.aa, session=session, bench_cpu=bench_cpu,
+            self._set(state="running", campaign=campaign, plan=plan.name, aa=plan.aa, slots=plan.slot_envs,
+                      session=session, bench_cpu=bench_cpu,
                       n_cases=len(cases), passes=plan.passes if plan.passes > 0 else "unlimited",
                       workers={v: {"pid": h["pid"], **h["placement"]} for v, h in hello.items()},
                       started_at=now(), **store.counts())
@@ -352,6 +429,7 @@ class Runner:
                 self._start_watchdog(stop_dt, token)
             reason = self._loop(store, plan, cases, session, bench_cpu, stop_dt)
         finally:
+            _clear_active()
             store.end_session(session, reason)
             self._set(state="finished" if reason in ("plan complete", "nothing left to run") else
                       ("error" if reason == "error" else "stopped"),
@@ -509,6 +587,27 @@ def _trial_summary(case_id: str, ms: list[dict]) -> dict:
     return out
 
 
+def _write_active(slot_envs: dict) -> None:
+    """Tell `pgmbench build` (another process) which envs are in use, so it refuses to replace them."""
+    try:
+        paths.RESULTS.mkdir(parents=True, exist_ok=True)
+        ACTIVE_FILE.write_text(json.dumps({"pid": os.getpid(), "envs": sorted(set(slot_envs.values()))}))
+    except OSError:
+        pass
+
+
+def _clear_active() -> None:
+    try:
+        ACTIVE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def busy_check(plan: Plan) -> None:
+    for name in (plan.baseline, plan.candidate):
+        check_variant_name(name)
+
+
 def list_campaigns() -> list[dict]:
     out = []
     if not paths.RESULTS.exists():
@@ -521,6 +620,8 @@ def list_campaigns() -> list[dict]:
                 plan = s.get_meta("plan") or {}
                 out.append({"campaign": d.name, "plan": plan.get("plan", {}).get("name"),
                             "aa": bool(plan.get("plan", {}).get("aa", False)),
+                            "baseline": plan.get("plan", {}).get("baseline", "main"),
+                            "candidate": plan_from_raw(plan).slot_envs["branch"] if plan else None,
                             "created_at": s.get_meta("created_at"), **s.counts()})
             finally:
                 s.close()

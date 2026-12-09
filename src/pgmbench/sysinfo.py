@@ -59,6 +59,18 @@ def pick_benchmark_cpu() -> tuple[int, list[int]]:
     return lp, others
 
 
+def low_impact_self() -> None:
+    """Idle priority and every logical processor except the benchmark core's (inherited by child processes,
+    i.e. the whole compiler tree on Windows)."""
+    lp, others = pick_benchmark_cpu()
+    p = psutil.Process()
+    if others:
+        p.cpu_affinity(others)
+    if sys.platform == "win32":
+        p.nice(psutil.IDLE_PRIORITY_CLASS)
+    print(f"low impact: idle priority, logical processors {others} (benchmark core LP {lp} excluded)")
+
+
 def place_worker(pid: int, lp: int | None) -> None:
     p = psutil.Process(pid)
     if lp is not None:

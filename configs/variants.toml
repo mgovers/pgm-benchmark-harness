@@ -1,0 +1,25 @@
+# Build variants: name -> git ref in the PGM repository + toolchain.
+#   msvc       Windows, MSVC (production configuration)
+#   clang-cl   Windows, clang-cl from the Visual Studio LLVM component (MSVC headers, libraries, linker)
+#   wsl-gcc    Linux in WSL2 (Homebrew gcc 16), built and installed in ~/pgmbench inside WSL
+#   wsl-clang  Linux in WSL2 (Homebrew llvm clang)
+# "HEAD" is whatever is checked out in the PGM repository at build time; any commit sha / branch / tag works.
+#
+# Build:    uv run pgmbench build main-gcc branch-gcc          (no names = main + branch)
+# Ad hoc:   uv run pgmbench build --define old=1a2b3c4@msvc
+# Compare:  uv run pgmbench serve --start gcc-1 --plan smoke --baseline main-gcc --candidate branch-gcc
+
+# numpy release installed in every variant env (all envs must match)
+numpy = "2.5.5"
+
+# WSL compilers default to Homebrew (Linuxbrew): gcc-16 / g++-16 and llvm clang / clang++; override per variant
+# with cc = "...", cxx = "..." (absolute paths inside WSL).
+[variants]
+main = { ref = "main", toolchain = "msvc" }
+branch = { ref = "HEAD", toolchain = "msvc" }
+main-clangcl = { ref = "main", toolchain = "clang-cl" }
+branch-clangcl = { ref = "HEAD", toolchain = "clang-cl" }
+main-gcc = { ref = "main", toolchain = "wsl-gcc" }
+branch-gcc = { ref = "HEAD", toolchain = "wsl-gcc" }
+main-clang = { ref = "main", toolchain = "wsl-clang" }
+branch-clang = { ref = "HEAD", toolchain = "wsl-clang" }

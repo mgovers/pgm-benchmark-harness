@@ -12,12 +12,16 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="pgmbench", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_build = sub.add_parser("build", help="build Release/MSVC wheels of main and the checked-out branch")
+    p_build = sub.add_parser("build", help="build variants (configs/variants.toml): wheel + isolated env each")
+    p_build.add_argument("names", nargs="*", help="variant names (default: main branch)")
     p_build.add_argument("--repo", type=Path, default=paths.DEFAULT_PGM_REPO)
-    p_build.add_argument("--main-ref", default=paths.DEFAULT_VARIANTS["main"])
-    p_build.add_argument("--branch-ref", default=paths.DEFAULT_VARIANTS["branch"])
-    p_build.add_argument("--only", choices=["main", "branch"], help="build only one variant")
+    p_build.add_argument("--define", action="append", default=[], metavar="NAME=REF[@TOOLCHAIN]",
+                         help="ad-hoc variant, e.g. old=1a2b3c4@msvc (toolchains: msvc, clang-cl, wsl-gcc, wsl-clang)")
     p_build.add_argument("--force", action="store_true", help="rebuild even if the commit did not change")
+    p_build.add_argument("--low-impact", action="store_true",
+                         help="Windows builds: idle priority, off the benchmark core (to build while a campaign "
+                              "runs; WSL builds cannot be kept off a host core and are refused)")
+    p_vars = sub.add_parser("variants", help="list the configured variants and their build state")
 
     p_serve = sub.add_parser("serve", help="start the REST control server (and optionally a campaign)")
     p_serve.add_argument("--host", default="127.0.0.1")
@@ -27,7 +31,9 @@ def main(argv: list[str] | None = None) -> None:
                          help="plan name (configs/<plan>.toml): required to create a campaign, optional to resume")
     p_serve.add_argument("--stop-at", help="local wall-clock stop time for --start, e.g. 07:30")
     p_serve.add_argument("--aa", action="store_true", default=None,
-                         help="new campaign as A/A control: the main build in both slots")
+                         help="new campaign as A/A control: the baseline build in both slots")
+    p_serve.add_argument("--baseline", help="new campaign: baseline variant (slot 'main'; default: main)")
+    p_serve.add_argument("--candidate", help="new campaign: candidate variant (slot 'branch'; default: branch)")
     p_serve.add_argument("--exit-when-done", action="store_true", help="shut the server down when the run ends")
 
     p_plan = sub.add_parser("plan", help="print the cases a plan expands to (dry run)")
@@ -48,16 +54,40 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.command == "build":
-        from pgmbench.build import build_all
+        from pgmbench.build import build_all, load_variants, parse_define
 
-        variants = {"main": args.main_ref, "branch": args.branch_ref}
-        if args.only:
-            variants = {args.only: variants[args.only]}
-        build_all(args.repo.resolve(), variants, force=args.force)
+        known = load_variants()
+        defined = dict(parse_define(d) for d in args.define)
+        known.update(defined)
+        names = list(args.names) or ([] if defined else ["main", "branch"])
+        names += [n for n in defined if n not in names]
+        unknown = [n for n in names if n not in known]
+        if unknown:
+            parser.error(f"unknown variant(s) {unknown}; known: {', '.join(known)} (or use --define)")
+        if args.low_impact:
+            if any(known[n]["toolchain"].startswith("wsl-") for n in names):
+                parser.error("--low-impact cannot keep WSL builds off the benchmark core; build them when idle")
+            from pgmbench import sysinfo
+
+            sysinfo.low_impact_self()
+        build_all(args.repo.resolve(), {n: known[n] for n in names}, force=args.force)
+    elif args.command == "variants":
+        import json as _json
+
+        from pgmbench.build import load_variants
+
+        for n, v in load_variants().items():
+            p = paths.build_info_path(n)
+            st = "not built"
+            if p.exists():
+                b = _json.loads(p.read_text())
+                st = f"built {b.get('sha', '?')[:10]} {b.get('compiler') or b.get('msvc', '')}"
+            print(f"{n:16} {v['ref']:12} {v['toolchain']:10} {st}")
     elif args.command == "serve":
         from pgmbench.server import serve
 
         serve(args.host, args.port, start=args.start, plan=args.plan, stop_at=args.stop_at, aa=args.aa,
+              baseline=args.baseline, candidate=args.candidate,
               exit_when_done=args.exit_when_done)
     elif args.command == "plan":
         from pgmbench.plan import describe_plan

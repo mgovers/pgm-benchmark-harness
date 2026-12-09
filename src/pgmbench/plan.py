@@ -39,7 +39,8 @@ ITERATIVE = {("pf", "newton_raphson"), ("pf", "iterative_current"), ("se", "iter
              ("se", "newton_raphson")}
 
 PLAN_KEYS = ("seed", "reps", "core_reps", "warmup", "passes", "cooldown_s", "max_rep_seconds",
-             "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at", "aa")
+             "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at", "aa",
+             "baseline", "candidate")
 
 
 @dataclass
@@ -56,7 +57,9 @@ class Plan:
     validate_samples: int = 32
     cost_budget: float = 5e6  # microseconds per repetition (estimated)
     stop_at: str | None = None
-    aa: bool = False  # A/A control: the 'branch' slot runs the main build too (calibrates false positives)
+    aa: bool = False  # A/A control: the 'branch' slot runs the baseline build too (calibrates false positives)
+    baseline: str = "main"  # variant (configs/variants.toml) measured in slot 'main'
+    candidate: str = "branch"  # variant measured in slot 'branch'
     dims: dict = field(default_factory=dict)
     methods: dict = field(default_factory=lambda: dict(ALL_METHODS))
     raw: dict = field(default_factory=dict)
@@ -67,8 +70,9 @@ class Plan:
 
     @property
     def slot_envs(self) -> dict[str, str]:
-        """Measurement slot -> build (envs/<build>). Slots keep their names so the analysis is identical."""
-        return {"main": "main", "branch": "main-aa" if self.aa else "branch"}
+        """Measurement slot -> variant build. Slots keep their names ('main' = baseline, 'branch' =
+        candidate) so the analysis is identical for every pairing."""
+        return {"main": self.baseline, "branch": f"{self.baseline}-aa" if self.aa else self.candidate}
 
 
 def _apply(plan: Plan, raw: dict) -> Plan:
@@ -78,6 +82,12 @@ def _apply(plan: Plan, raw: dict) -> Plan:
             setattr(plan, k, cfg[k])
     if not isinstance(plan.aa, bool):
         raise ValueError("aa must be true or false")
+    from pgmbench.build import check_variant_name
+
+    check_variant_name(plan.baseline)
+    check_variant_name(plan.candidate)
+    if plan.baseline == plan.candidate and not plan.aa:
+        raise ValueError("baseline and candidate are the same variant: use aa = true for an A/A control")
     if plan.reps < 3:
         raise ValueError("reps must be >= 3")
     if plan.core_reps not in (0,) and plan.core_reps < 3:

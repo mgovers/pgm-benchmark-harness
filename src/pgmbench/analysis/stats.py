@@ -86,8 +86,14 @@ def screen_noise(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
         trial_wall = wall.groupby(reps["trial_id"]).transform("median")
         long = (trial_wall >= s.noise_min_rep_s) & reps["cycles"].notna() & (wall > 0)
         if long.sum() >= 10:
-            tsc_hz = float(np.median(reps.loc[long, "cycles"] / wall[long]))
-            reps.loc[long, "sched_frac"] = reps.loc[long, "cycles"] / (wall[long] * tsc_hz)
+            # one pooled rate (the TSC rate is a machine constant), unless the slots count in different units:
+            # Windows workers count TSC cycles (GHz), Linux (WSL) workers CPU nanoseconds (1e9/s) -> per slot
+            r = reps.loc[long, "cycles"] / wall[long]
+            rate = r.groupby(reps.loc[long, "variant"]).median()
+            if len(rate) > 1 and rate.max() / rate.min() < 1.5:
+                rate[:] = float(np.median(r))
+            hz = reps["variant"].map(rate)
+            reps.loc[long, "sched_frac"] = reps.loc[long, "cycles"] / (wall[long] * hz[long])
             reps["noisy"] = long & (reps["sched_frac"] < s.noise_sched_frac)
     ok = reps["error"].isna() & reps[s.column].notna() & (reps[s.column] > 0)
     reps["use"] = ok & (~reps["noisy"] if s.drop_noisy else True)
