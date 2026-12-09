@@ -166,7 +166,7 @@ def index() -> str:
 vertical-align:top}}td:first-child{{color:#666}}</style></head><body>
 <h2>pgmbench: {html.escape(str(s.get('state')))} {html.escape(pct)}</h2>
 <p><a href="/docs">API (start / stop / resume)</a> &middot; <a href="/status">status JSON</a> &middot;
-<a href="/campaigns">campaigns</a>{report_link} &middot; refreshes every 30 s</p>
+<a href="/campaigns">campaigns</a>{report_link}{' &middot; <a href="/overview">overview</a>' if any((paths.RESULTS / "_overview").glob("*.html")) else ''} &middot; refreshes every 30 s</p>
 <table>{rows}</table>{tb}</body></html>"""
 
 
@@ -227,6 +227,26 @@ def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", pr
                                  f"?metric={metric}, or run: uv run pgmbench report {campaign} --metric {metric}")
     # redirect to the file URL, so the report's relative link to its details page resolves
     return RedirectResponse(f"/report/{campaign}/{f.name}", status_code=307)
+
+
+@app.get("/report/_overview/{fname}", summary="A combined overview of several campaigns (pgmbench overview)")
+def overview_file(fname: str):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.html", fname):
+        raise HTTPException(404, "not an overview page")
+    f = paths.RESULTS / "_overview" / fname
+    if not f.exists():
+        raise HTTPException(404, f"no overview {fname!r}: uv run pgmbench overview <campaigns...> --name <name>")
+    return FileResponse(f, media_type="text/html")
+
+
+@app.get("/overview", summary="List of combined overviews")
+def overviews():
+    d = paths.RESULTS / "_overview"
+    files = sorted(d.glob("*.html")) if d.exists() else []
+    if len(files) == 1:
+        return RedirectResponse(f"/report/_overview/{files[0].name}", status_code=307)
+    items = "".join(f'<li><a href="/report/_overview/{f.name}">{f.stem}</a></li>' for f in files)
+    return HTMLResponse(f"<h1>overviews</h1><ul>{items or '<li>none yet</li>'}</ul>")
 
 
 @app.get("/report/{campaign}/{fname}", summary="A report page by file name (summary or details)")

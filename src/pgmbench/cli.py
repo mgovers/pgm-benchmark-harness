@@ -53,6 +53,13 @@ def main(argv: list[str] | None = None) -> None:
                        help="descriptive report from 1 trial per case on (report-prelim*.html); per-case verdicts "
                             "still need 3 trials")
 
+    p_ov = sub.add_parser("overview", help="combined overview of several campaigns (e.g. one per compiler), "
+                                           "linking to their reports: results/_overview/<name>.html")
+    p_ov.add_argument("campaign", nargs="+", help="campaign names, in display order")
+    p_ov.add_argument("--name", default="overview", help="overview name (file name)")
+    p_ov.add_argument("--metric", choices=["wall", "cycles", "core"], default="wall")
+    p_ov.add_argument("--margin", type=float, default=0.02, help="equivalence margin (0.02 = +-2%%)")
+
     args = parser.parse_args(argv)
 
     if args.command == "build":
@@ -100,6 +107,15 @@ def main(argv: list[str] | None = None) -> None:
 
         run_report(args.campaign, metric=args.metric, margin=args.margin, keep_noisy=args.keep_noisy,
                    watch=args.watch, preliminary=args.preliminary)
+    elif args.command == "overview":
+        from pgmbench import sysinfo
+        from pgmbench.analysis.overview import build_overview
+        from pgmbench.analysis.stats import Settings
+
+        _, others = sysinfo.pick_benchmark_cpu()  # off the benchmark core, below normal priority
+        sysinfo.place_controller(others)
+        out = build_overview(args.campaign, Settings(metric=args.metric, margin=args.margin), args.name)
+        print(f"overview: {out}  -> also served at http://127.0.0.1:8765/report/_overview/{out.name}")
 
 
 if __name__ == "__main__":

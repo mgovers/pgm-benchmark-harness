@@ -324,62 +324,86 @@ def _aa_table(camp: Campaign, s: stats.Settings) -> pd.DataFrame:
     return _AA_CACHE[key]
 
 
+def glance_key(df: pd.DataFrame) -> np.ndarray:
+    return (np.where(df["symmetric"], "sym", "asym") + " "
+            + np.where(df["batch"] == "init", "init (model construction)", df["calc"]))
+
+
+def glance_order(keys) -> list[str]:
+    return sorted(keys, key=lambda k: (k.split(" ", 1)[0] != "asym", "init" in k, k))
+
+
+def _gm(r) -> float:
+    return 100 * (np.exp(np.log(r).mean()) - 1)
+
+
+def _sd(r) -> float:  # spread of the per-case change across cases, in % (SD of the log-ratio)
+    return 100 * float(np.std(np.log(r), ddof=1)) if len(r) > 1 else float("nan")
+
+
+def fmt_change(gm: float, sd: float) -> str:
+    return f"{gm:+.1f}% <span class=small>(±{sd:.1f})</span>" if np.isfinite(sd) else f"{gm:+.1f}%"
+
+
+def glance_rows(ct: pd.DataFrame, ct_aa: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Per symmetry x calculation type (model construction separately): cases, geometric-mean change A/B and
+    A/A with their SD across cases, and the per-case verdict counts. None when no case is usable yet."""
+    u = stats.usable(ct) if len(ct) else ct
+    if u is None or u.empty:
+        return None
+    u = u.assign(_k=glance_key(u))
+    ua = stats.usable(ct_aa) if ct_aa is not None and len(ct_aa) else None
+    aa = ua.assign(_k=glance_key(ua)).groupby("_k")["ratio"] if ua is not None and len(ua) else None
+    rows = []
+    for k in glance_order(u["_k"].unique()):
+        g = u[u["_k"] == k]
+        v = g["verdict"]
+        a = aa.get_group(k) if aa is not None and k in aa.groups else None
+        rows.append({"group": k, "cases": len(g), "gm": _gm(g["ratio"]), "sd": _sd(g["ratio"]),
+                     "aa_gm": _gm(a) if a is not None else np.nan, "aa_sd": _sd(a) if a is not None else np.nan,
+                     "faster": int(v.isin(["improvement", "possible improvement"]).sum()),
+                     "slower": int(v.isin(["regression", "possible regression"]).sum()),
+                     "tested": int((~g["low_n"]).sum())})
+    return pd.DataFrame(rows).set_index("group")
+
+
+def change_marker(gm: float, margin_pct: float) -> tuple[str, str]:
+    if gm < -margin_pct:
+        return "+ faster", "#1e8449"
+    if gm > margin_pct:
+        return "&minus; slower", "#c0392b"
+    return "&plusmn; about equal", "#555"
+
+
 def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settings) -> str:
     """At a glance: one row per symmetry x calculation type (model construction separately), the cross-case
     geometric mean change A/B and (with an internal control) A/A side by side, the per-case verdict counts and a
     plain +/- marker. Same case selection as the aggregates (comparable; >= MIN_TRIALS trials, or >= 1 in the
     preliminary report)."""
-    u = stats.usable(ct) if len(ct) else ct
-    if u is None or u.empty:
+    g = glance_rows(ct, ct_aa)
+    if g is None:
         return ("<h2>At a glance</h2><p><i>No case has " + (f"{stats.MIN_TRIALS} trials" if not s.preliminary
                 else "a trial") + " yet" + ("" if s.preliminary else "; the preliminary report shows the single "
                 "trials so far") + ".</i></p>")
-    ua = stats.usable(ct_aa) if ct_aa is not None and len(ct_aa) else None
-
-    def key(df):
-        return (np.where(df["symmetric"], "sym", "asym") + " "
-                + np.where(df["batch"] == "init", "init (model construction)", df["calc"]))
-
-    def sd(r):  # spread of the per-case change across the cases of a row, in % (SD of the log-ratio)
-        return 100 * float(np.std(np.log(r), ddof=1)) if len(r) > 1 else float("nan")
-
-    def fmt(r) -> str:
-        v = sd(r)
-        return f"{gm(r):+.1f}% <span class=small>(±{v:.1f})</span>" if np.isfinite(v) else f"{gm(r):+.1f}%"
-
-    def gm(r):
-        return 100 * (np.exp(np.log(r).mean()) - 1)
-
-    u = u.assign(_k=key(u))
-    aa = ua.assign(_k=key(ua)).groupby("_k")["ratio"].apply(fmt) if ua is not None and len(ua) else pd.Series(dtype=object)
+    has_aa = ct_aa is not None and g["aa_gm"].notna().any()
     m = 100 * s.margin
     rows = []
-    order = sorted(u["_k"].unique(), key=lambda k: (k.split(" ", 1)[0] != "asym", "init" in k, k))
-    for k in order:
-        g = u[u["_k"] == k]
-        ab = gm(g["ratio"])
-        v = g["verdict"]
-        reg = int(v.isin(["regression", "possible regression"]).sum())
-        imp = int(v.isin(["improvement", "possible improvement"]).sum())
-        tested = int((~g["low_n"]).sum())
-        if ab < -m:
-            sign, color = "+ faster", "#1e8449"
-        elif ab > m:
-            sign, color = "&minus; slower", "#c0392b"
-        else:
-            sign, color = "&plusmn; about equal", "#555"
-        aa_txt = aa[k] if k in aa.index else ""
-        verdicts = f"{imp} faster / {reg} slower of {tested}" if tested else "not tested yet"
-        rows.append(f"<tr><td style='text-align:left'>{html.escape(k)}</td><td>{len(g)}</td>"
-                    f"<td><b>{fmt(g['ratio'])}</b></td><td style='color:{color};text-align:left'><b>{sign}</b></td>"
-                    + (f"<td>{aa_txt}</td>" if ua is not None else "") + f"<td>{verdicts}</td></tr>")
+    for k, r in g.iterrows():
+        sign, color = change_marker(r["gm"], m)
+        aa_txt = fmt_change(r["aa_gm"], r["aa_sd"]) if np.isfinite(r["aa_gm"]) else ""
+        verdicts = (f"{r['faster']} faster / {r['slower']} slower of {r['tested']}" if r["tested"]
+                    else "not tested yet")
+        rows.append(f"<tr><td style='text-align:left'>{html.escape(k)}</td><td>{r['cases']}</td>"
+                    f"<td><b>{fmt_change(r['gm'], r['sd'])}</b></td>"
+                    f"<td style='color:{color};text-align:left'><b>{sign}</b></td>"
+                    + (f"<td>{aa_txt}</td>" if has_aa else "") + f"<td>{verdicts}</td></tr>")
     head = ("<tr><th>group</th><th>cases</th><th>A/B change</th><th></th>"
-            + ("<th>A/A change<br>(control vs main)</th>" if ua is not None else "")
+            + ("<th>A/A change<br>(control vs main)</th>" if has_aa else "")
             + "<th>per-case verdicts<br>(significant)</th></tr>")
     note = (f"<p class=small>Geometric mean over cases of branch/main (&lt; 0 = branch faster), with (±) the "
             "standard deviation of the per-case change across the cases of the row; "
             f"+ / &minus; when beyond the ±{m:g}% margin. "
-            + ("A/A should stay near 0: it is the same build in two processes. " if ua is not None else "")
+            + ("A/A should stay near 0: it is the same build in two processes. " if has_aa else "")
             + ("Preliminary: mostly single trials, descriptive only. " if s.preliminary else "")
             + "Details and tests in the sections below.</p>")
     return (f"<h2>At a glance</h2><table class=tbl><thead>{head}</thead><tbody>{''.join(rows)}</tbody></table>"
