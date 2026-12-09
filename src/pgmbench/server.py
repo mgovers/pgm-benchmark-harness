@@ -11,18 +11,20 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import json
 import re
 import os
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Literal
 
 import psutil
 
 import uvicorn
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -65,23 +67,37 @@ class ReportJobs:
                     "exit_code": rc}
 
     def start(self, campaign: str, metric: str, preliminary: bool = False) -> dict:
+        return self._start_job(("report", campaign, metric, preliminary), f"report for {campaign!r} ({metric})",
+                               ["report", campaign, "--metric", metric] + (["--preliminary"] if preliminary else []),
+                               paths.RESULTS / campaign / f"report-job-{metric}.log",
+                               {"campaign": campaign, "metric": metric, "preliminary": preliminary,
+                                "url": _report_url(campaign, metric, preliminary)})
+
+    def start_overview(self, name: str, campaigns: list[str], metric: str) -> dict:
+        d = paths.RESULTS / "_overview"
+        d.mkdir(parents=True, exist_ok=True)
+        return self._start_job(("overview", name, metric), f"overview {name!r} ({metric})",
+                               ["overview", *campaigns, "--name", name, "--metric", metric],
+                               d / f"{name}-job-{metric}.log",
+                               {"overview": name, "campaigns": campaigns, "metric": metric,
+                                "url": _overview_url(name, metric)})
+
+    def _start_job(self, key: tuple, what: str, args: list[str], log: Path, info: dict) -> dict:
         with self.lock:
             if self._running():
                 raise HTTPException(409, f"a report job is already running: {self.job}")
-            key = (campaign, metric, preliminary)
             wait = self.last_start.get(key, 0) + REPORT_MIN_INTERVAL_S - time.time()
             if wait > 0:
-                raise HTTPException(429, f"report for {campaign!r} ({metric}) was requested less than "
+                raise HTTPException(429, f"{what} was requested less than "
                                          f"{REPORT_MIN_INTERVAL_S // 60} min ago; retry in {wait:.0f} s",
                                     headers={"Retry-After": str(int(wait) + 1)})
-            log = paths.RESULTS / campaign / f"report-job-{metric}.log"
             flags = 0
             if sys.platform == "win32":
                 flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
             with log.open("w", encoding="utf-8") as fh:
                 self.proc = subprocess.Popen(
-                    [sys.executable, "-c", "from pgmbench.cli import main; main()", "report", campaign,
-                     "--metric", metric] + (["--preliminary"] if preliminary else []), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    [sys.executable, "-c", "from pgmbench.cli import main; main()", *args],
+                    stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                     cwd=str(paths.ROOT), creationflags=flags)
             try:  # off the benchmark core right away (the CLI also does this itself once imported)
                 _, others = sysinfo.pick_benchmark_cpu()
@@ -90,9 +106,8 @@ class ReportJobs:
             except (psutil.Error, OSError):
                 pass
             self.last_start[key] = time.time()
-            self.job = {"campaign": campaign, "metric": metric, "preliminary": preliminary, "pid": self.proc.pid,
-                        "started_at": dt.datetime.now().isoformat(timespec="seconds"), "log": str(log),
-                        "url": _report_url(campaign, metric, preliminary)}
+            self.job = {**info, "pid": self.proc.pid, "started_at": dt.datetime.now().isoformat(timespec="seconds"),
+                        "log": str(log)}
             return {**self.job, "state": "running"}
 
 
@@ -109,6 +124,16 @@ def _campaign_dir(campaign: str):
 def _report_file(campaign: str, metric: str, preliminary: bool = False):
     suffix = ("" if metric == "wall" else f"-{metric}") + ("-prelim" if preliminary else "")
     return _campaign_dir(campaign) / f"report{suffix}.html"
+
+
+def _overview_file(name: str, metric: str = "wall") -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise HTTPException(404, f"invalid overview name {name!r}")
+    return paths.RESULTS / "_overview" / f"{name}{'' if metric == 'wall' else '-' + metric}.html"
+
+
+def _overview_url(name: str, metric: str = "wall") -> str:
+    return f"/report/_overview/{_overview_file(name, metric).name}"
 
 
 def _report_url(campaign: str, metric: str, preliminary: bool = False) -> str:
@@ -239,14 +264,56 @@ def overview_file(fname: str):
     return FileResponse(f, media_type="text/html")
 
 
-@app.get("/overview", summary="List of combined overviews")
-def overviews():
+def _overview_defs() -> dict[str, list[str]]:
     d = paths.RESULTS / "_overview"
-    files = sorted(d.glob("*.html")) if d.exists() else []
-    if len(files) == 1:
-        return RedirectResponse(f"/report/_overview/{files[0].name}", status_code=307)
-    items = "".join(f'<li><a href="/report/_overview/{f.name}">{f.stem}</a></li>' for f in files)
+    out = {}
+    for f in sorted(d.glob("*.json")) if d.exists() else []:
+        try:
+            out[f.stem] = json.loads(f.read_text(encoding="utf-8")).get("campaigns", [])
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+@app.get("/overview", summary="List of combined overviews (name -> campaigns, url)")
+def overviews(html_page: bool = Query(True, alias="html", description="HTML page (false: JSON)")):
+    defs = _overview_defs()
+    if not html_page:
+        return {n: {"campaigns": c, "url": _overview_url(n), "generated": (
+            dt.datetime.fromtimestamp(_overview_file(n).stat().st_mtime).isoformat(timespec="seconds")
+            if _overview_file(n).exists() else None)} for n, c in defs.items()}
+    if len(defs) == 1:
+        return RedirectResponse(_overview_url(next(iter(defs))), status_code=307)
+    items = "".join(f'<li><a href="{_overview_url(n)}">{n}</a>: {", ".join(c)}</li>' for n, c in defs.items())
     return HTMLResponse(f"<h1>overviews</h1><ul>{items or '<li>none yet</li>'}</ul>")
+
+
+@app.get("/overview/{name}", summary="Latest generated combined overview (refresh: POST /overview/{name}/refresh)")
+def overview(name: str, metric: Literal["wall", "cycles", "core"] = "wall"):
+    f = _overview_file(name, metric)
+    if not f.exists():
+        raise HTTPException(404, f"no overview {name!r} ({metric}) yet: POST /overview/{name}/refresh")
+    return RedirectResponse(_overview_url(name, metric), status_code=307)
+
+
+@app.post("/overview/{name}/refresh", summary="Generate a combined overview in a low-priority background process")
+def overview_refresh(name: str, campaigns: list[str] | None = Query(
+                         None, description="campaigns in display order; default: the overview's existing list"),
+                     metric: Literal["wall", "cycles", "core"] = "wall"):
+    """Starts `pgmbench overview <campaigns> --name <name>` as a separate process (below-normal priority, off
+    the benchmark core). It reads each campaign's database and computes its at-a-glance numbers (final where
+    cases have 3 trials, else preliminary); it does not regenerate the campaigns' own reports. Without
+    `campaigns` the existing definition is reused (every `pgmbench report <campaign>` also refreshes the
+    overviews that include it). Same job slot and limits as the report refresh; poll GET /report-job."""
+    _overview_file(name, metric)  # validates the name
+    camps = campaigns or _overview_defs().get(name)
+    if not camps:
+        raise HTTPException(404, f"no overview {name!r} yet: pass the campaigns, e.g. ?campaigns=ctl-msvc-1"
+                                 "&campaigns=ctl-gcc-1")
+    for c in camps:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", c):
+            raise HTTPException(422, f"invalid campaign name {c!r}")
+    return reports.start_overview(name, camps, metric)
 
 
 @app.get("/report/{campaign}/{fname}", summary="A report page by file name (summary or details)")
@@ -283,9 +350,9 @@ def report_job() -> dict:
     s = reports.state()
     if s.get("state") in ("done", "failed"):
         try:
-            s["generated"] = dt.datetime.fromtimestamp(
-                _report_file(s["campaign"], s["metric"], s.get("preliminary", False)).stat().st_mtime
-            ).isoformat(timespec="seconds")
+            f = (_overview_file(s["overview"], s["metric"]) if "overview" in s else
+                 _report_file(s["campaign"], s["metric"], s.get("preliminary", False)))
+            s["generated"] = dt.datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")
         except (OSError, HTTPException):
             pass
     return s
