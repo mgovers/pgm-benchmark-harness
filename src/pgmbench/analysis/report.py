@@ -335,11 +335,18 @@ def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settin
         return (np.where(df["symmetric"], "sym", "asym") + " "
                 + np.where(df["batch"] == "init", "init (model construction)", df["calc"]))
 
+    def sd(r):  # spread of the per-case change across the cases of a row, in % (SD of the log-ratio)
+        return 100 * float(np.std(np.log(r), ddof=1)) if len(r) > 1 else float("nan")
+
+    def fmt(r) -> str:
+        v = sd(r)
+        return f"{gm(r):+.1f}% <span class=small>(±{v:.1f})</span>" if np.isfinite(v) else f"{gm(r):+.1f}%"
+
     def gm(r):
         return 100 * (np.exp(np.log(r).mean()) - 1)
 
     u = u.assign(_k=key(u))
-    aa = ua.assign(_k=key(ua)).groupby("_k")["ratio"].apply(gm) if ua is not None and len(ua) else pd.Series(dtype=float)
+    aa = ua.assign(_k=key(ua)).groupby("_k")["ratio"].apply(fmt) if ua is not None and len(ua) else pd.Series(dtype=object)
     m = 100 * s.margin
     rows = []
     order = sorted(u["_k"].unique(), key=lambda k: (k.split(" ", 1)[0] != "asym", "init" in k, k))
@@ -356,15 +363,16 @@ def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settin
             sign, color = "&minus; slower", "#c0392b"
         else:
             sign, color = "&plusmn; about equal", "#555"
-        aa_txt = f"{aa[k]:+.1f}%" if k in aa.index else ""
+        aa_txt = aa[k] if k in aa.index else ""
         verdicts = f"{imp} faster / {reg} slower of {tested}" if tested else "not tested yet"
         rows.append(f"<tr><td style='text-align:left'>{html.escape(k)}</td><td>{len(g)}</td>"
-                    f"<td><b>{ab:+.1f}%</b></td><td style='color:{color};text-align:left'><b>{sign}</b></td>"
+                    f"<td><b>{fmt(g['ratio'])}</b></td><td style='color:{color};text-align:left'><b>{sign}</b></td>"
                     + (f"<td>{aa_txt}</td>" if ua is not None else "") + f"<td>{verdicts}</td></tr>")
     head = ("<tr><th>group</th><th>cases</th><th>A/B change</th><th></th>"
             + ("<th>A/A change<br>(control vs main)</th>" if ua is not None else "")
             + "<th>per-case verdicts<br>(significant)</th></tr>")
-    note = (f"<p class=small>Geometric mean over cases of branch/main (&lt; 0 = branch faster); "
+    note = (f"<p class=small>Geometric mean over cases of branch/main (&lt; 0 = branch faster), with (±) the "
+            "standard deviation of the per-case change across the cases of the row; "
             f"+ / &minus; when beyond the ±{m:g}% margin. "
             + ("A/A should stay near 0: it is the same build in two processes. " if ua is not None else "")
             + ("Preliminary: mostly single trials, descriptive only. " if s.preliminary else "")
