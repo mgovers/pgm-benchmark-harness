@@ -102,6 +102,9 @@ class Worker:
         self.tag = f"pgmbench-worker-{uuid.uuid4().hex}"
         if self.wsl:
             pin = ["taskset", "-c", str(bench_cpu)] if bench_cpu is not None else []
+            lib = self.info.get("ld_library_path")
+            if lib:  # Homebrew compiler runtime (see build.WSL_RUNTIME_LIB)
+                pin = ["env", f"LD_LIBRARY_PATH={lib}", *pin]
             cmd = ["wsl.exe", "-d", self.info.get("wsl_distro", wsl_distro()), "--cd", "/", "--exec", *pin,
                    self.info["python_path"], "-u", "-I", to_wsl_path(paths.WORKER_MAIN), self.tag]
         else:

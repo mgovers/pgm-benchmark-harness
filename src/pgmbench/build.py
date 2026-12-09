@@ -38,7 +38,10 @@ TOOLCHAINS = ("msvc", "clang-cl", "wsl-gcc", "wsl-clang")
 _BREW = "/home/linuxbrew/.linuxbrew"
 WSL_COMPILERS = {"wsl-gcc": (f"{_BREW}/bin/gcc-16", f"{_BREW}/bin/g++-16"),
                  "wsl-clang": (f"{_BREW}/opt/llvm/bin/clang", f"{_BREW}/opt/llvm/bin/clang++")}
-WSL_LDFLAGS = "-static-libstdc++ -static-libgcc"
+WSL_LDFLAGS = ""  # dynamic C++ runtime (a static libstdc++/libgcc crashed in PGM's logger callback)
+# Homebrew compilers need their own, newer libstdc++ at run time (the system one lacks the GLIBCXX version), and
+# numpy loads libstdc++.so.6 first, so an rpath is not enough: the worker runs with LD_LIBRARY_PATH set to this
+WSL_RUNTIME_LIB = f"{_BREW}/lib/gcc/current"
 # what CMake must report as "The CXX compiler identification is ..."
 COMPILER_ID = {"msvc": "msvc", "clang-cl": "clang", "wsl-gcc": "gnu", "wsl-clang": "clang"}
 ACTIVE_FILE = paths.RESULTS / ".active.json"  # written by the runner while a campaign runs
@@ -75,7 +78,7 @@ def load_variants() -> dict[str, dict]:
     out = {name: {"ref": ref, "toolchain": "msvc"} for name, ref in paths.DEFAULT_VARIANTS.items()}
     for name, v in raw.items():
         out[name] = {"ref": v["ref"], "toolchain": v.get("toolchain", "msvc"),
-                     **{k: v[k] for k in ("cc", "cxx") if k in v}}
+                     **{k: v[k] for k in ("cc", "cxx", "ldflags", "runtime_lib") if k in v}}
     for name, v in out.items():
         _check_variant(name, v["toolchain"])
     return out
@@ -285,7 +288,8 @@ def wsl_run(script: str, log: Path | None = None, timeout: float | None = None) 
         f.unlink(missing_ok=True)
 
 
-def _build_wsl(name: str, toolchain: str, src_info: dict, repo: Path, cc: str, cxx: str) -> dict:
+def _build_wsl(name: str, toolchain: str, src_info: dict, repo: Path, cc: str, cxx: str,
+               ldflags: str = WSL_LDFLAGS, runtime_lib: str = WSL_RUNTIME_LIB) -> dict:
     work = paths.BUILDS / name
     work.mkdir(parents=True, exist_ok=True)
     tar = work / "src.tar"
@@ -299,9 +303,8 @@ B="$HOME/pgmbench/builds/{name}"; E="$HOME/pgmbench/envs/{name}"
 rm -rf "$B" "$E"; mkdir -p "$B/src"
 tar -xf "{to_wsl_path(tar)}" -C "$B/src"
 export CC="{cc}" CXX="{cxx}"
-# Homebrew compilers ship a newer libstdc++ than the system's, and numpy loads the system libstdc++.so.6 first:
-# link the C++ runtime statically into the PGM library so it runs with its own compiler's runtime
-export LDFLAGS="{WSL_LDFLAGS}"
+export LDFLAGS="{ldflags}"
+export LD_LIBRARY_PATH="{runtime_lib}"  # also for the import check below (same as the worker)
 echo "@@compiler=$("{cxx}" --version | head -1)"
 uv build --wheel --python {PYTHON_VERSION} --out-dir "$B/dist" "$B/src"
 W=$(ls "$B"/dist/*.whl | head -1)
@@ -331,7 +334,7 @@ echo "@@kernel=$(uname -r)"
     return {"wheel": kv["wheel"], "wheel_sha256": kv["wheel_sha256"], "compiler": kv["compiler"],
             "pgm_version": kv["pgm_version"], "platform": "wsl", "wsl_distro": wsl_distro(),
             "wsl_kernel": kv["kernel"], "env_root": kv["env_root"], "python_path": kv["python_path"],
-            "wsl_home": kv["home"], "cc": cc, "cxx": cxx, "ldflags": WSL_LDFLAGS,
+            "wsl_home": kv["home"], "cc": cc, "cxx": cxx, "ldflags": ldflags, "ld_library_path": runtime_lib,
             "build_seconds": round((dt.datetime.now() - t0).total_seconds())}
 
 
@@ -344,7 +347,8 @@ def _wsl_env_ok(info: dict) -> bool:
 
 # ------------------------------------------------------------------ entry points
 def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchain: str = "msvc",
-                  cc: str | None = None, cxx: str | None = None) -> dict:
+                  cc: str | None = None, cxx: str | None = None, ldflags: str | None = None,
+                  runtime_lib: str | None = None) -> dict:
     _check_variant(name, toolchain)
     if toolchain.startswith("wsl-"):
         cc, cxx = cc or WSL_COMPILERS[toolchain][0], cxx or WSL_COMPILERS[toolchain][1]
@@ -353,7 +357,8 @@ def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchai
     if info_path.exists() and not force:
         existing = json.loads(info_path.read_text())
         if existing.get("sha") == src_info["sha"] and existing.get("toolchain", "msvc") == toolchain \
-                and existing.get("cxx") == cxx and _wsl_env_ok(existing):
+                and existing.get("cxx") == cxx and existing.get("ldflags", WSL_LDFLAGS) == (WSL_LDFLAGS if ldflags is None else ldflags) \
+                and _wsl_env_ok(existing):
             print(f"[{name}] up to date ({src_info['sha'][:10]}, {toolchain}), skipping (use --force to rebuild)")
             return existing
     busy = variants_in_use()
@@ -362,7 +367,8 @@ def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchai
                            "env under the running workers. Stop the campaign first.")
     t0 = dt.datetime.now()
     if toolchain.startswith("wsl-"):
-        built = _build_wsl(name, toolchain, src_info, repo, cc, cxx)
+        built = _build_wsl(name, toolchain, src_info, repo, cc, cxx, WSL_LDFLAGS if ldflags is None else ldflags,
+                           WSL_RUNTIME_LIB if runtime_lib is None else runtime_lib)
     else:
         built = _build_windows(name, toolchain, src_info, repo)
     info = {"variant": name, **src_info, "repo": str(repo), "toolchain": toolchain, "python": PYTHON_VERSION,
@@ -375,7 +381,8 @@ def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchai
 
 def build_all(repo: Path, variants: dict[str, dict], force: bool = False) -> dict[str, dict]:
     # sequential on purpose: each build already saturates all cores
-    return {name: build_variant(name, v["ref"], repo, force, v["toolchain"], v.get("cc"), v.get("cxx"))
+    return {name: build_variant(name, v["ref"], repo, force, v["toolchain"], v.get("cc"), v.get("cxx"), v.get("ldflags"),
+                          v.get("runtime_lib"))
             for name, v in variants.items()}
 
 
