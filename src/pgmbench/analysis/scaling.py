@@ -82,7 +82,7 @@ def trend(tr: pd.DataFrame, ct: pd.DataFrame) -> pd.DataFrame:
         # fitted ratio at the largest measured work point
         i = int(np.argmax(g["n_nodes"].to_numpy(float) * g["scenarios"].clip(lower=1).to_numpy(float)))
         x0 = X[i]
-        fit, fse = float(x0 @ beta), float(np.sqrt(x0 @ cov @ x0))
+        fit, fse = float(x0 @ beta), float(np.sqrt(max(float(x0 @ cov @ x0), 0.0)))  # tiny negative from rounding
         row["largest_point"] = f"n={g['n_nodes'].iloc[i]}, s={g['scenarios'].iloc[i]}"
         row["ratio_at_largest"] = float(np.exp(fit))
         row["ratio_at_largest_ci95"] = f"[{np.exp(fit - tcrit * fse):.4f}, {np.exp(fit + tcrit * fse):.4f}]"
