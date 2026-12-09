@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 from pgmbench import paths, sysinfo
 from pgmbench.plan import expand, load_plan
 from pgmbench.runner import Runner, list_campaigns
+from pgmbench.theme import THEME_BODY, THEME_CSS, THEME_HEAD
 
 runner = Runner()
 app = FastAPI(
@@ -221,12 +222,13 @@ def index() -> str:
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">
 <title>pgmbench: {html.escape(str(s.get('state')))}</title>
-<style>body{{font:14px system-ui;margin:2em;max-width:60em}}td{{padding:2px 10px;border-bottom:1px solid #ddd;
-vertical-align:top}}td:first-child{{color:#666}}</style></head><body>
+<style>{THEME_CSS}
+body{{font:14px system-ui;margin:2em;max-width:60em}}td{{padding:2px 10px;border-bottom:1px solid var(--line);
+vertical-align:top}}td:first-child{{color:var(--muted)}}</style>{THEME_HEAD}</head><body>
 <h2>pgmbench: {html.escape(str(s.get('state')))} {html.escape(pct)}</h2>
 <p><a href="/docs">API (start / stop / resume)</a> &middot; <a href="/status">status JSON</a> &middot;
 <a href="/campaigns">campaigns</a>{report_link}{' &middot; <a href="/overview">overview</a>' if any((paths.RESULTS / "_overview").glob("*.html")) else ''} &middot; refreshes every 30 s</p>
-<table>{rows}</table>{tb}</body></html>"""
+<table>{rows}</table>{tb}{THEME_BODY}</body></html>"""
 
 
 @app.get("/status", summary="Current runner status (served from memory)")

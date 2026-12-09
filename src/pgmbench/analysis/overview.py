@@ -78,7 +78,7 @@ def _links(name: str, folder: Path, metric: str) -> str:
             out.append(f'{label}: <a href="../{name}/{stem}.html">summary</a> · '
                        f'<a href="../{name}/{stem}-details.html">details</a>')
         else:
-            out.append(f"<span style='color:#999'>{label}: not generated</span>")
+            out.append(f"<span style='color:var(--muted)'>{label}: not generated</span>")
     return "<br>".join(out)
 
 
@@ -105,7 +105,7 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
         rows.append(f"<tr><td style='text-align:left'><b>{html.escape(b['compiler'])}</b><br>"
                     f"<span class=small>{html.escape(b['name'])}</span></td>"
                     f"<td>{b['full_passes']} of {b['passes'] or '–'}</td>"
-                    f"<td class=small>{pp} <span style='color:#999'>of {b['cases'] - b['pruned']}</span></td>"
+                    f"<td class=small>{pp} <span style='color:var(--muted)'>of {b['cases'] - b['pruned']}</span></td>"
                     f"<td>{b['adaptive_trials'] or ''}</td>"
                     f"<td class=small style='text-align:left'>{html.escape(b['state'])}</td>"
                     f"<td class=small>{html.escape(b['aa'] or '')}</td>"
@@ -133,7 +133,7 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
                     continue
                 r = g.loc[k]
                 sign, color = change_marker(r["gm"], m)
-                aa = (f"<br><span class=small style='color:#777'>A/A {r['aa_gm']:+.1f}% (±{r['aa_sd']:.1f})</span>"
+                aa = (f"<br><span class=small style='color:var(--muted)'>A/A {r['aa_gm']:+.1f}% (±{r['aa_sd']:.1f})</span>"
                       if np.isfinite(r["aa_gm"]) else "")
                 ver = (f"<br><span class=small>{r['faster']}↓ {r['slower']}↑ of {r['tested']} sig.</span>"
                        if r["tested"] else "")

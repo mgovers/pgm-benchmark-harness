@@ -15,6 +15,7 @@ from plotly.subplots import make_subplots
 from pgmbench import paths
 from pgmbench.analysis import scaling, stats
 from pgmbench.analysis.load import Campaign, batch_order, load, topology_key
+from pgmbench.theme import THEME_BODY, THEME_CSS, THEME_HEAD
 
 PCT = lambda r: 100 * (r - 1)  # noqa: E731
 METRIC_SHORT = {"wall": "wall-clock", "cycles": "CPU cycles", "core": "C++ core time"}
@@ -369,10 +370,10 @@ def glance_rows(ct: pd.DataFrame, ct_aa: pd.DataFrame | None) -> pd.DataFrame | 
 
 def change_marker(gm: float, margin_pct: float) -> tuple[str, str]:
     if gm < -margin_pct:
-        return "+ faster", "#1e8449"
+        return "+ faster", "var(--good)"
     if gm > margin_pct:
-        return "&minus; slower", "#c0392b"
-    return "&plusmn; about equal", "#555"
+        return "&minus; slower", "var(--bad)"
+    return "&plusmn; about equal", "var(--neutral)"
 
 
 def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settings) -> str:
@@ -594,19 +595,20 @@ def nav_bar(campaign: str, folder: Path, metric: str, preliminary: bool, details
             else:
                 cmd = f"uv run pgmbench report {campaign}" + ("" if m == "wall" else f" --metric {m}") + \
                     (" --preliminary" if prelim else "")
-                row.append(f"<td style='color:#999' title='{html.escape(cmd)}'>{METRIC_SHORT[m]}: not generated</td>")
+                row.append(f"<td style='color:var(--muted)' title='{html.escape(cmd)}'>{METRIC_SHORT[m]}: not generated</td>")
         label = "preliminary (from 1 trial)" if prelim else "final (≥ 3 trials)"
         cells.append(f"<tr><th style='text-align:left'>{label}</th>{''.join(row)}</tr>")
     return (f"<table class='tbl nav'>{''.join(cells)}</table><p class=small>Hover over a greyed-out entry for the "
             "command that generates it.</p>")
 
 
-CSS = """body{font:14px system-ui,sans-serif;margin:1.5em auto;max-width:1500px;padding:0 1em;color:#222}
-h1{margin-bottom:0}h2{border-bottom:2px solid #ddd;padding-bottom:4px;margin-top:2em}
-.tbl{border-collapse:collapse;font-size:12px}.tbl td,.tbl th{border-bottom:1px solid #e5e5e5;padding:2px 8px;
-text-align:right}.tbl th{background:#f4f6f7;position:sticky;top:0}.small{color:#666;font-size:12px}
+CSS = THEME_CSS + """
+body{font:14px system-ui,sans-serif;margin:1.5em auto;max-width:1500px;padding:0 1em}
+h1{margin-bottom:0}h2{border-bottom:2px solid var(--rule);padding-bottom:4px;margin-top:2em}
+.tbl{border-collapse:collapse;font-size:12px}.tbl td,.tbl th{border-bottom:1px solid var(--line);padding:2px 8px;
+text-align:right}.tbl th{background:var(--head);position:sticky;top:0}.small{color:var(--muted);font-size:12px}
 .kpi{display:inline-block;margin:0 1.5em 0.5em 0}.kpi b{font-size:20px;display:block}
-.warn{background:#fef5e7;border-left:4px solid #e67e22;padding:6px 10px}
+.warn{background:var(--warnbg);border-left:4px solid #e67e22;padding:6px 10px}
 details{margin:0.5em 0}summary{cursor:pointer;font-weight:600}
 .nav td,.nav th{text-align:left;padding:2px 12px 2px 0}.nav{margin:0.4em 0}"""
 
@@ -854,7 +856,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
 
 def _write_html(path: Path, title: str, parts: list[str]) -> None:
     doc = (f"<!doctype html><html><head><meta charset=utf-8><title>{title}</title>"
-           f"<style>{CSS}</style></head><body>{''.join(parts)}</body></html>")
+           f"<style>{CSS}</style>{THEME_HEAD}</head><body>{''.join(parts)}{THEME_BODY}</body></html>")
     tmp = path.with_suffix(".tmp")
     tmp.write_text(doc, encoding="utf-8")
     tmp.replace(path)  # atomic: the server never serves a half-written report
