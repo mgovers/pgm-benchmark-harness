@@ -274,7 +274,25 @@ def overview_file(fname: str):
     f = paths.RESULTS / "_overview" / fname
     if not f.exists():
         raise HTTPException(404, f"no overview {fname!r}: uv run pgmbench overview <campaigns...> --name <name>")
+    _refresh_if_stale(f)
     return FileResponse(f, media_type="text/html")
+
+
+def _refresh_if_stale(f: Path) -> None:
+    """An overview is a snapshot; viewing it starts a background refresh once any of its campaigns' data is
+    newer (a campaign started, a pass ran on). Bounded by the job slot and the 5-minute limit; the viewer sees
+    the current snapshot and gets the new one on the next reload."""
+    m = re.fullmatch(r"(.+?)(?:-(cycles|core))?\.html", f.name)
+    camps = _overview_defs().get(m.group(1)) if m else None
+    if not camps:
+        return
+    newest = max((g.stat().st_mtime for c in camps for g in (paths.RESULTS / c).glob("results.sqlite*")),
+                 default=0.0)
+    if newest > f.stat().st_mtime + 60:
+        try:
+            reports.start_overview(m.group(1), camps, m.group(2) or "wall")
+        except HTTPException:  # another job running, or refreshed recently
+            pass
 
 
 def _overview_defs() -> dict[str, list[str]]:
