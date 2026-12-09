@@ -8,6 +8,23 @@ from pathlib import Path
 from pgmbench import paths
 
 
+def _default_host() -> str:
+    """Local setting, not in git: env PGMBENCH_HOST or results/server.toml (`host = "0.0.0.0"`). Read when the
+    server starts, so a running chain script picks it up at its next campaign without being edited."""
+    import os
+    import tomllib
+
+    if os.environ.get("PGMBENCH_HOST"):
+        return os.environ["PGMBENCH_HOST"]
+    f = paths.RESULTS / "server.toml"
+    if f.exists():
+        try:
+            return str(tomllib.loads(f.read_text(encoding="utf-8")).get("host", "127.0.0.1"))
+        except (OSError, ValueError):
+            pass
+    return "127.0.0.1"
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="pgmbench", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -24,7 +41,9 @@ def main(argv: list[str] | None = None) -> None:
     p_vars = sub.add_parser("variants", help="list the configured variants and their build state")
 
     p_serve = sub.add_parser("serve", help="start the REST control server (and optionally a campaign)")
-    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--host", default=_default_host(),
+                         help="listen address (default: env PGMBENCH_HOST, else `host` in results/server.toml, "
+                              "else 127.0.0.1); 0.0.0.0 = reachable from other devices, read-only for them")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--start", metavar="CAMPAIGN", help="immediately start/resume this campaign")
     p_serve.add_argument("--plan", default=None,

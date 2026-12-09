@@ -25,7 +25,7 @@ import psutil
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from pgmbench import paths, sysinfo
@@ -40,6 +40,19 @@ app = FastAPI(
     version="0.1.0",
 )
 _exit_when_done = False
+
+_LOCAL = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+@app.middleware("http")
+async def _read_only_for_remote(request, call_next):
+    """With --host 0.0.0.0 other devices can watch progress and reports, but only this machine may change
+    anything: every non-GET request (start, stop, refresh, shutdown) from a non-loopback client gets a 403."""
+    client = request.client.host if request.client else ""
+    if request.method not in ("GET", "HEAD", "OPTIONS") and client not in _LOCAL:
+        return JSONResponse({"detail": "read-only from other devices: start / stop / refresh only from the "
+                                       "benchmark machine itself"}, status_code=403)
+    return await call_next(request)
 
 REPORT_MIN_INTERVAL_S = 300  # at most one on-demand report per (campaign, metric) per 5 minutes
 
@@ -384,8 +397,16 @@ def _exit_watch():
 def serve(host: str, port: int, start: str | None = None, plan: str | None = None, stop_at: str | None = None,
           aa: bool | None = None, baseline: str | None = None, candidate: str | None = None,
           exit_when_done: bool = False, until_pass: int | None = None) -> None:
-    base = f"http://{host}:{port}"
+    base = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
     print(f"\n  progress page : {base}/\n  API (Swagger) : {base}/docs\n  status JSON   : {base}/status\n", flush=True)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        import socket
+
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            ip = "<this machine's address>"
+        print(f"  on the network: http://{ip}:{port}/  (read-only for other devices)\n", flush=True)
     if start:
         try:
             st = runner.start(start, plan, stop_at, aa=aa, baseline=baseline, candidate=candidate,
