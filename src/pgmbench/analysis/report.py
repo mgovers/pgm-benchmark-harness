@@ -96,9 +96,9 @@ def fig_coverage(camp: Campaign) -> go.Figure:
         colorscale=[[0, "#f5b7b1"], [lo, "#f5b7b1"], [lo, "#fdfefe"], [3 * lo, "#d6eaf8"], [1, "#1b4f72"]],
         colorbar={"title": "trials"}, hovertemplate="%{y}<br>%{x}<br>trials: %{z}<br>%{text}<extra></extra>"))
     fig.update_layout(title="Search-space coverage: completed trials per case<br><sup>blank = not in the campaign "
-                            "(over cost budget) &middot; red = skipped (crashed / dominated by a too-slow case) &middot;"
-                            " * = slow boundary case &middot; M = iteration/result mismatch &middot; E = error"
-                            f" &middot; verdicts need ≥ {stats.MIN_TRIALS} trials</sup>",
+                            "(over cost budget) · red = skipped (crashed / dominated by a too-slow case) ·"
+                            " * = slow boundary case · M = iteration/result mismatch · E = error"
+                            f" · verdicts need ≥ {stats.MIN_TRIALS} trials</sup>",
                       height=max(400, 15 * len(rows) + 220), xaxis={"tickangle": -60, "tickfont": {"size": 9}},
                       yaxis={"tickfont": {"size": 9}, "autorange": "reversed"}, margin={"l": 300})
     return fig
@@ -305,12 +305,79 @@ def aa_summary(ct: pd.DataFrame, s: stats.Settings) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+_AA_CACHE: dict = {}
+
+
+def _aa_table(camp: Campaign, s: stats.Settings) -> pd.DataFrame:
+    """Per-case table of the internal A/A comparison (control vs main), computed once per report."""
+    import dataclasses
+
+    key = (id(camp), repr(s))
+    if key not in _AA_CACHE:
+        _AA_CACHE.clear()
+        _AA_CACHE[key] = stats.case_table(camp, dataclasses.replace(s, pair=("control", "main")))[0]
+    return _AA_CACHE[key]
+
+
+def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settings) -> str:
+    """At a glance: one row per symmetry x calculation type (model construction separately), the cross-case
+    geometric mean change A/B and (with an internal control) A/A side by side, the per-case verdict counts and a
+    plain +/- marker. Same case selection as the aggregates (comparable; >= MIN_TRIALS trials, or >= 1 in the
+    preliminary report)."""
+    u = stats.usable(ct) if len(ct) else ct
+    if u is None or u.empty:
+        return ("<h2>At a glance</h2><p><i>No case has " + (f"{stats.MIN_TRIALS} trials" if not s.preliminary
+                else "a trial") + " yet" + ("" if s.preliminary else "; the preliminary report shows the single "
+                "trials so far") + ".</i></p>")
+    ua = stats.usable(ct_aa) if ct_aa is not None and len(ct_aa) else None
+
+    def key(df):
+        return (np.where(df["symmetric"], "sym", "asym") + " "
+                + np.where(df["batch"] == "init", "init (model construction)", df["calc"]))
+
+    def gm(r):
+        return 100 * (np.exp(np.log(r).mean()) - 1)
+
+    u = u.assign(_k=key(u))
+    aa = ua.assign(_k=key(ua)).groupby("_k")["ratio"].apply(gm) if ua is not None and len(ua) else pd.Series(dtype=float)
+    m = 100 * s.margin
+    rows = []
+    order = sorted(u["_k"].unique(), key=lambda k: (k.split(" ", 1)[0] != "asym", "init" in k, k))
+    for k in order:
+        g = u[u["_k"] == k]
+        ab = gm(g["ratio"])
+        v = g["verdict"]
+        reg = int(v.isin(["regression", "possible regression"]).sum())
+        imp = int(v.isin(["improvement", "possible improvement"]).sum())
+        tested = int((~g["low_n"]).sum())
+        if ab < -m:
+            sign, color = "+ faster", "#1e8449"
+        elif ab > m:
+            sign, color = "&minus; slower", "#c0392b"
+        else:
+            sign, color = "&plusmn; about equal", "#555"
+        aa_txt = f"{aa[k]:+.1f}%" if k in aa.index else ""
+        verdicts = f"{imp} faster / {reg} slower of {tested}" if tested else "not tested yet"
+        rows.append(f"<tr><td style='text-align:left'>{html.escape(k)}</td><td>{len(g)}</td>"
+                    f"<td><b>{ab:+.1f}%</b></td><td style='color:{color};text-align:left'><b>{sign}</b></td>"
+                    + (f"<td>{aa_txt}</td>" if ua is not None else "") + f"<td>{verdicts}</td></tr>")
+    head = ("<tr><th>group</th><th>cases</th><th>A/B change</th><th></th>"
+            + ("<th>A/A change<br>(control vs main)</th>" if ua is not None else "")
+            + "<th>per-case verdicts<br>(significant)</th></tr>")
+    note = (f"<p class=small>Geometric mean over cases of branch/main (&lt; 0 = branch faster); "
+            f"+ / &minus; when beyond the ±{m:g}% margin. "
+            + ("A/A should stay near 0: it is the same build in two processes. " if ua is not None else "")
+            + ("Preliminary: mostly single trials, descriptive only. " if s.preliminary else "")
+            + "Details and tests in the sections below.</p>")
+    return (f"<h2>At a glance</h2><table class=tbl><thead>{head}</thead><tbody>{''.join(rows)}</tbody></table>"
+            + note)
+
+
 def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
     """Internal A/A: control vs main (both the baseline build, separate processes) in the same trials as A/B."""
     import dataclasses
 
-    sa = dataclasses.replace(s, pair=("control", "main"))
-    ct_aa, _, reps_aa = stats.case_table(camp, sa)
+    ct_aa = _aa_table(camp, s)
     out = ["<h2>Internal A/A control &mdash; <i>control</i> vs <i>main</i> (both the baseline build)</h2>"
            "<p class=small>Measured in the same trials as the A/B comparison, with the same rules. There is no true "
            "difference here: a cross-case shift or more significant cases than the FDR allows point to a bias of "
@@ -543,6 +610,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             "reps (this metric)": len(reps), "dropped noisy": f"{100 * reps['noisy'].mean():.1f}%"
             if len(reps) and "noisy" in reps else "-", "sessions": len(camp.sessions)}
     parts.append("".join(f"<div class=kpi><b>{v}</b>{k}</div>" for k, v in kpis.items()))
+    parts.append(glance_section(ct, _aa_table(camp, s) if has_control else None, s))
     parts.append(f'<p>Per-case forest plots and table, absolute cost model, mismatches, noise diagnostics, '
                  f'errors and sessions: <a href="{details.name}">details page</a> (CSV exports in '
                  f'<code>analysis{suffix}/</code>).</p>')
