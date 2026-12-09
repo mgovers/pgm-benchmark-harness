@@ -57,7 +57,7 @@ def _row_label(df: pd.DataFrame) -> pd.Series:
 def fig_coverage(camp: Campaign) -> go.Figure:
     pc = camp.cases.copy()
     pc["config"] = _row_label(pc)
-    pc["col"] = "n=" + pc["n_nodes"].astype(str) + " b=" + pc["batch"]
+    pc["col"] = pc["n_nodes"].astype(str) + " / " + pc["batch"]  # n_nodes / batch (short: one column each)
     t = camp.trials
     done = t[t["status"] == "complete"].groupby("case_id").size() if len(t) else pd.Series(dtype=int)
     err = t[t["status"] == "error"].groupby("case_id").size() if len(t) else pd.Series(dtype=int)
@@ -82,7 +82,7 @@ def fig_coverage(camp: Campaign) -> go.Figure:
 
     pc["mark"] = pc.apply(mark, axis=1)
     pc["z"] = np.where(pc["mark"] == "skip", -1, pc["trials"])
-    cols = [f"n={n} b={b}" for n in sorted(pc["n_nodes"].unique()) for b in batch_order(pc["batch"])]
+    cols = [f"{n} / {b}" for n in sorted(pc["n_nodes"].unique()) for b in batch_order(pc["batch"])]
     cols = [c for c in cols if c in set(pc["col"])]
     rows = sorted(pc["config"].unique())
     z = pc.pivot_table(index="config", columns="col", values="z", aggfunc="max").reindex(index=rows, columns=cols)
@@ -94,12 +94,13 @@ def fig_coverage(camp: Campaign) -> go.Figure:
         z=z.to_numpy(), x=cols, y=rows, text=text.fillna("").to_numpy(), texttemplate="%{text}",
         textfont={"size": 8}, zmin=-1, zmax=zmax, xgap=1, ygap=1,
         colorscale=[[0, "#f5b7b1"], [lo, "#f5b7b1"], [lo, "#fdfefe"], [3 * lo, "#d6eaf8"], [1, "#1b4f72"]],
-        colorbar={"title": "trials"}, hovertemplate="%{y}<br>%{x}<br>trials: %{z}<br>%{text}<extra></extra>"))
+        colorbar={"title": {"text": "trials", "side": "right"}}, hovertemplate="%{y}<br>%{x}<br>trials: %{z}<br>%{text}<extra></extra>"))
     fig.update_layout(title="Search-space coverage: completed trials per case<br><sup>blank = not in the campaign "
                             "(over cost budget) · red = skipped (crashed / dominated by a too-slow case) ·"
                             " * = slow boundary case · M = iteration/result mismatch · E = error"
                             f" · verdicts need ≥ {stats.MIN_TRIALS} trials</sup>",
-                      height=max(400, 15 * len(rows) + 220), xaxis={"tickangle": -60, "tickfont": {"size": 9}},
+                      height=max(400, 15 * len(rows) + 240),
+                      xaxis={"tickangle": -90, "tickfont": {"size": 9}, "title": {"text": "n_nodes / batch"}},
                       yaxis={"tickfont": {"size": 9}, "autorange": "reversed"}, margin={"l": 300})
     return fig
 
@@ -247,11 +248,11 @@ def fig_scaling(pts: pd.DataFrame, coef: pd.DataFrame, unit: str) -> dict:
         a, b = next(iter(vis_map.values()))
         for i in range(a, b):
             data[i]["visible"] = True
-    layout = {"updatemenus": [{"buttons": buttons, "x": 1.0, "y": 1.12, "xanchor": "right", "yanchor": "bottom"}]
-              if buttons else [], "margin": {"t": 110}, "height": 560,
+    layout = {"updatemenus": [{"buttons": buttons, "x": 0, "y": 1.02, "xanchor": "left", "yanchor": "bottom"}]
+              if buttons else [], "margin": {"t": 130}, "height": 580,
               "title": {"text": f"Scaling: {configs[0] if configs else '(not enough batch data yet)'}"},
-              "xaxis": {"type": "log", "title": {"text": "scenarios"}},
-              "yaxis": {"type": "log", "title": {"text": unit}}}
+              "xaxis": {"type": "log", "title": {"text": "scenarios"}, "dtick": "D2"},
+              "yaxis": {"type": "log", "title": {"text": unit}, "dtick": "D2"}}
     return {"data": data, "layout": layout}
 
 
@@ -271,15 +272,18 @@ def fig_noise(tr: pd.DataFrame, reps: pd.DataFrame, ct: pd.DataFrame, s: stats.S
     if len(r) > 20000:
         r = r.sample(20000, random_state=0)
     data.append({"type": "scattergl", "x": iso(r["started"]), "y": _list(r["sched_frac"]), "mode": "markers",
-                 "name": "scheduled fraction", "xaxis": "x", "yaxis": "y2",
+                 "name": "scheduled fraction", "xaxis": "x2", "yaxis": "y2",
                  "marker": {"size": 3, "opacity": 0.6, "color": _list(np.where(r["noisy"], "#e74c3c", "#7f8c8d"))}})
-    layout = {"height": 600, "title": {"text": "Noise diagnostics"},
-              "grid": {"rows": 2, "columns": 1, "pattern": "independent"},
-              "xaxis": {"anchor": "y", "matches": "x2", "showticklabels": False},
-              "yaxis": {"title": {"text": "% change per trial"}, "range": [-30, 30], "domain": [0.55, 1.0]},
-              "xaxis2": {"anchor": "y2"},
-              "yaxis2": {"title": {"text": f"scheduled fraction (reps ≥ {s.noise_min_rep_s * 1e3:g} ms; red = dropped)"},
-                         "domain": [0.0, 0.45]}}
+    layout = {"height": 620,
+              "title": {"text": "Noise diagnostics<br><sup>top: change per trial (branch vs main) over time · bottom: "
+                                f"scheduled fraction per rep (reps ≥ {s.noise_min_rep_s * 1e3:g} ms; red = dropped as "
+                                "noisy)</sup>"},
+              "margin": {"t": 90},
+              "xaxis": {"anchor": "y", "matches": "x2", "showticklabels": False, "type": "date"},
+              "yaxis": {"title": {"text": "% change"}, "range": [-30, 30], "domain": [0.55, 1.0]},
+              "xaxis2": {"anchor": "y2", "type": "date", "title": {"text": "time"}, "ticklabelstandoff": 6},
+              "yaxis2": {"title": {"text": "sched. fraction"}, "domain": [0.0, 0.45], "anchor": "x2"},
+              "legend": {"orientation": "h", "y": -0.15, "x": 0.5, "xanchor": "center", "yanchor": "top"}}
     return {"data": data, "layout": layout}
 
 
