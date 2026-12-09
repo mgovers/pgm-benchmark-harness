@@ -38,6 +38,7 @@ TOOLCHAINS = ("msvc", "clang-cl", "wsl-gcc", "wsl-clang")
 _BREW = "/home/linuxbrew/.linuxbrew"
 WSL_COMPILERS = {"wsl-gcc": (f"{_BREW}/bin/gcc-16", f"{_BREW}/bin/g++-16"),
                  "wsl-clang": (f"{_BREW}/opt/llvm/bin/clang", f"{_BREW}/opt/llvm/bin/clang++")}
+WSL_LDFLAGS = "-static-libstdc++ -static-libgcc"
 # what CMake must report as "The CXX compiler identification is ..."
 COMPILER_ID = {"msvc": "msvc", "clang-cl": "clang", "wsl-gcc": "gnu", "wsl-clang": "clang"}
 ACTIVE_FILE = paths.RESULTS / ".active.json"  # written by the runner while a campaign runs
@@ -271,7 +272,8 @@ def wsl_run(script: str, log: Path | None = None, timeout: float | None = None) 
     """Run a bash script inside WSL (from a file, so no quoting issues), cwd = $HOME."""
     f = paths.BUILDS / "_wsl" / f"script-{os.getpid()}-{abs(hash(script)) % 10**8}.sh"
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_bytes(("set -euo pipefail\ncd \"$HOME\"\nexport PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n"
+    # exec 2>&1: wsl.exe relays stdout and stderr separately and they would overwrite each other in one log file
+    f.write_bytes(("set -euo pipefail\nexec 2>&1\ncd \"$HOME\"\nexport PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n"
                    + script).encode())
     cmd = ["wsl.exe", "-d", wsl_distro(), "--exec", "bash", to_wsl_path(f)]
     try:
@@ -297,11 +299,15 @@ B="$HOME/pgmbench/builds/{name}"; E="$HOME/pgmbench/envs/{name}"
 rm -rf "$B" "$E"; mkdir -p "$B/src"
 tar -xf "{to_wsl_path(tar)}" -C "$B/src"
 export CC="{cc}" CXX="{cxx}"
+# Homebrew compilers ship a newer libstdc++ than the system's, and numpy loads the system libstdc++.so.6 first:
+# link the C++ runtime statically into the PGM library so it runs with its own compiler's runtime
+export LDFLAGS="{WSL_LDFLAGS}"
 echo "@@compiler=$("{cxx}" --version | head -1)"
 uv build --wheel --python {PYTHON_VERSION} --out-dir "$B/dist" "$B/src"
 W=$(ls "$B"/dist/*.whl | head -1)
 uv venv --python {PYTHON_VERSION} "$E"
 uv pip install --python "$E/bin/python" "$W" {f'numpy=={pin}' if pin else ''}
+"$E/bin/python" -c 'import numpy, power_grid_model'  # fails the build if the library cannot be loaded
 echo "@@wheel=$(basename "$W")"
 echo "@@wheel_sha256=$(sha256sum "$W" | cut -d' ' -f1)"
 echo "@@env_root=$E"
@@ -325,7 +331,7 @@ echo "@@kernel=$(uname -r)"
     return {"wheel": kv["wheel"], "wheel_sha256": kv["wheel_sha256"], "compiler": kv["compiler"],
             "pgm_version": kv["pgm_version"], "platform": "wsl", "wsl_distro": wsl_distro(),
             "wsl_kernel": kv["kernel"], "env_root": kv["env_root"], "python_path": kv["python_path"],
-            "wsl_home": kv["home"], "cc": cc, "cxx": cxx,
+            "wsl_home": kv["home"], "cc": cc, "cxx": cxx, "ldflags": WSL_LDFLAGS,
             "build_seconds": round((dt.datetime.now() - t0).total_seconds())}
 
 
