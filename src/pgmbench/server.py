@@ -121,6 +121,8 @@ class StartRequest(BaseModel):
     stop_at: str | None = Field(None, description="'07:30' (next occurrence), '+8h', '+90m', ISO datetime or 'never'; "
                                 "default: the plan's stop_at, if any")
     passes: int | None = Field(None, description="override the plan's number of passes (0 = until stopped)")
+    until_pass: int | None = Field(None, description="end this run after pass N (the campaign's plan is unchanged; "
+                                   "resume later without it to continue): advance several campaigns pass by pass")
     allow_rebuilt: bool = Field(False, description="resume even though the wheels changed (not apples-to-apples!)")
     aa: bool | None = Field(None, description="A/A control campaign: run the baseline build in both slots "
                             "(new campaigns only; default: the plan's aa)")
@@ -186,7 +188,7 @@ def start(req: StartRequest = Body(openapi_examples={
 })) -> dict:
     try:
         return runner.start(req.campaign, req.plan, req.stop_at, req.passes, req.allow_rebuilt, req.aa,
-                            req.baseline, req.candidate)
+                            req.baseline, req.candidate, req.until_pass)
     except (RuntimeError, ValueError, FileNotFoundError) as e:
         raise HTTPException(409, str(e)) from e
 
@@ -294,12 +296,13 @@ def _exit_watch():
 
 def serve(host: str, port: int, start: str | None = None, plan: str | None = None, stop_at: str | None = None,
           aa: bool | None = None, baseline: str | None = None, candidate: str | None = None,
-          exit_when_done: bool = False) -> None:
+          exit_when_done: bool = False, until_pass: int | None = None) -> None:
     base = f"http://{host}:{port}"
     print(f"\n  progress page : {base}/\n  API (Swagger) : {base}/docs\n  status JSON   : {base}/status\n", flush=True)
     if start:
         try:
-            st = runner.start(start, plan, stop_at, aa=aa, baseline=baseline, candidate=candidate)
+            st = runner.start(start, plan, stop_at, aa=aa, baseline=baseline, candidate=candidate,
+                              until_pass=until_pass)
             print(f"  started {'A/A control ' if st.get('aa') or aa else ''}campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
                   "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n", flush=True)
         except (RuntimeError, ValueError, FileNotFoundError) as e:

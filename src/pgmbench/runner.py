@@ -231,6 +231,7 @@ class Runner:
         self._status: dict = {"state": "idle"}
         self._token = 0  # identifies the current run (stale watchdogs must not act on a newer run)
         self._harness: dict | None = None  # worker-code hashes at the start of the current run
+        self.until_pass: int | None = None  # run limit (passes), not part of the frozen plan
 
     # ------------------------------------------------------------------ control
     def status(self) -> dict:
@@ -249,11 +250,19 @@ class Runner:
 
     def start(self, campaign: str, plan_name: str | None, stop_at: str | None, passes: int | None = None,
               allow_rebuilt: bool = False, aa: bool | None = None, baseline: str | None = None,
-              candidate: str | None = None) -> dict:
+              candidate: str | None = None, until_pass: int | None = None) -> dict:
+        """until_pass: end this run once passes 1..until_pass are complete (reason 'pass limit reached'),
+        without changing the campaign's frozen plan; a later run without it continues (and does the adaptive
+        phase once all base passes are done; until_pass = passes stops before it). Lets several campaigns
+        advance breadth-first, pass by pass. A limit above the plan's passes is ignored."""
+        if until_pass is not None and until_pass < 1:
+            raise ValueError("until_pass must be >= 1")
         with self.start_lock:  # two quick /start calls must not start two runner threads
-            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline, candidate)
+            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline, candidate,
+                               until_pass)
 
-    def _start(self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline=None, candidate=None) -> dict:
+    def _start(self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline=None, candidate=None,
+               until_pass=None) -> dict:
         if self.running():
             raise RuntimeError("a campaign is already running; stop it first")
         store, plan, cases = self._open_campaign(campaign, plan_name, allow_rebuilt, aa, baseline,
@@ -265,6 +274,7 @@ class Runner:
             raise
         if passes is not None:
             plan.passes = passes
+        self.until_pass = until_pass
         self.stop_mode = None
         self._token += 1
         self._status = {"state": "starting", "campaign": campaign,
@@ -447,7 +457,8 @@ class Runner:
         finally:
             _clear_active()
             store.end_session(session, reason)
-            self._set(state="finished" if reason.startswith(("plan complete", "nothing left to run")) else
+            self._set(state="finished" if reason.startswith(("plan complete", "nothing left to run",
+                                                              "pass limit reached")) else
                       ("error" if reason == "error" else "stopped"),
                       end_reason=reason, current=None, ended_at=now(), **store.counts())
 
@@ -455,7 +466,12 @@ class Runner:
         pass_idx = 0
         done = store.done_keys()
         crashes: dict[str, int] = store.crash_counts()  # persisted: survives resume
-        while plan.unlimited or pass_idx < plan.passes:
+        limit = self.until_pass  # run limit: base passes 1..limit only (pass_idx < limit)
+        if limit is not None and (plan.unlimited or limit <= plan.passes):  # = passes: stop before adaptive
+            last = limit
+        else:
+            last, limit = (None if plan.unlimited else plan.passes), None
+        while (last is None) or pass_idx < last:
             order = pass_order(plan, cases, pass_idx)
             todo = [c for c in order if (c["id"], pass_idx) not in done]
             ran = 0
@@ -496,6 +512,8 @@ class Runner:
             if ran:
                 self._aa_check(store, plan)
             pass_idx += 1
+        if limit is not None:
+            return f"pass limit reached ({limit} of {'unlimited' if plan.unlimited else plan.passes} passes)"
         if plan.adaptive:
             return self._adaptive(store, plan, cases, session, bench_cpu, stop_dt, pass_idx)
         return "plan complete"

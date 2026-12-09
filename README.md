@@ -31,6 +31,7 @@ The server prints:
 | action | request |
 |---|---|
 | start new campaign | `POST /start {"campaign": "overnight-1", "plan": "overnight"}` (stops at the plan's `stop_at = "07:30"`; override with `"stop_at"`, `"never"` disables) |
+| run only up to pass N | `POST /start {"campaign": "...", "until_pass": 1}` or `--until-pass 1`: ends after base pass N without changing the frozen plan (resume later to continue; `until_pass` = the plan's `passes` stops before the adaptive phase). Advances several campaigns breadth-first, e.g. pass 1 for every compiler before pass 2 (`results/run-full-all.sh` does this) |
 | resume (next evening) | `POST /start {"campaign": "overnight-1", "stop_at": "07:30"}`, or `uv run pgmbench serve --start overnight-1 --stop-at 07:30 --exit-when-done` (no `--plan` needed: the campaign keeps its own plan and frozen case list) |
 | stop after current trial | `POST /stop {"mode": "graceful"}` |
 | stop now (current trial discarded) | `POST /stop {"mode": "immediate"}` |

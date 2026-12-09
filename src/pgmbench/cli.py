@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> None:
     p_serve.add_argument("--baseline", help="new campaign: baseline variant (slot 'main'; default: main)")
     p_serve.add_argument("--candidate", help="new campaign: candidate variant (slot 'branch'; default: branch)")
     p_serve.add_argument("--exit-when-done", action="store_true", help="shut the server down when the run ends")
+    p_serve.add_argument("--until-pass", type=int, metavar="N",
+                         help="end this run after pass N (plan unchanged; resume later to continue)")
 
     p_plan = sub.add_parser("plan", help="print the cases a plan expands to (dry run)")
     p_plan.add_argument("plan")
@@ -88,7 +90,7 @@ def main(argv: list[str] | None = None) -> None:
 
         serve(args.host, args.port, start=args.start, plan=args.plan, stop_at=args.stop_at, aa=args.aa,
               baseline=args.baseline, candidate=args.candidate,
-              exit_when_done=args.exit_when_done)
+              exit_when_done=args.exit_when_done, until_pass=args.until_pass)
     elif args.command == "plan":
         from pgmbench.plan import describe_plan
 
