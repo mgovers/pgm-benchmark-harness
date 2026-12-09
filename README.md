@@ -175,7 +175,8 @@ circuit: three-phase vs single-phase-to-ground fault) x `topology` x `n_nodes` x
 
 * **topology**: `radial` (feeders of 20 nodes off one stiff source), `light` (radial plus ~3% extra lines that
   close small local loops within a feeder: node s to s+3), `heavy` (square lattice: transmission-like, many
-  cycles, significant LU fill-in).
+  cycles, significant LU fill-in). Reports call them **radial**, **lightly meshed** and **heavily meshed** (in that
+  order; radial is the reference level of the effects model); plans and case ids keep the short names.
 * **load_scale**: multiplies all loads (1 = lightly loaded; 20 gives u_min of about 0.86-0.98 p.u. depending on
   the topology), so iterative methods need more iterations. Init-only cases use load_scale 1 only, and pf
   init-only cases only `symmetric = true` (pf inputs do not depend on it, so the asym case would be a duplicate).

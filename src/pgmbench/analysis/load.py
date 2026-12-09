@@ -15,6 +15,16 @@ from pgmbench import paths
 # relative difference of mean u_pu between the variants above which results count as different
 RESULT_TOL = 1e-6
 
+# display names of the grid topologies (case ids and stored data keep the short plan names), in display order:
+# radial first (the most relevant use), then by meshing. Also the reference level of the effects model.
+TOPOLOGY_LABEL = {"radial": "radial", "light": "lightly meshed", "heavy": "heavily meshed"}
+TOPOLOGY_ORDER = list(TOPOLOGY_LABEL.values())
+HEAVY = TOPOLOGY_LABEL["heavy"]
+
+
+def topology_key(t: str) -> int:
+    return TOPOLOGY_ORDER.index(t) if t in TOPOLOGY_ORDER else len(TOPOLOGY_ORDER)
+
 
 def batch_scenarios(b: str) -> int:
     """Number of scenarios a case calculates (init: 0, single: 1)."""
@@ -49,6 +59,7 @@ def _connect(db: Path) -> sqlite3.Connection:
 def _case_dims(df: pd.DataFrame, specs: dict) -> pd.DataFrame:
     df["batch"] = df["batch"].astype(str)
     df["symmetric"] = df["symmetric"].astype(bool)
+    df["topology"] = df["topology"].map(lambda t: TOPOLOGY_LABEL.get(t, t))
     df["scenarios"] = df["batch"].map(batch_scenarios)
     df["load_scale"] = df["case_id"].map(lambda c: float(specs.get(c, {}).get("load_scale", 1.0)))
     return df

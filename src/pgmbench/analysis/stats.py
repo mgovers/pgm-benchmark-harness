@@ -46,6 +46,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from pgmbench.analysis.load import topology_key
+
 MIN_TRIALS = 3
 VERDICT_ORDER = ["regression", "possible regression", "inconclusive", "equivalent", "possible improvement",
                  "improvement"]
@@ -252,11 +254,13 @@ def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:
     c["log_ratio"] = np.log(c["ratio"])
     c["sym"] = np.where(c["symmetric"], "sym", "asym")
     c["part"] = np.where(c["batch"] == "init", "init (model construction)", "calculation")
+    # ordered categories: groupby lists radial first, then lightly / heavily meshed
+    c["topology"] = pd.Categorical(c["topology"], sorted(c["topology"].unique(), key=topology_key), ordered=True)
     rows = []
     groups = [["part", "sym"]] + [["part", "sym", d] for d in ("calc", "method", "topology", "n_nodes", "batch",
                                                                "load_scale")]
     for keys in groups:
-        for vals, g in c.groupby(keys):
+        for vals, g in c.groupby(keys, observed=True):
             if vals[0].startswith("init") and keys[-1] in ("method", "batch", "load_scale"):
                 continue
             res = summarize(g["log_ratio"].to_numpy(), s)
@@ -296,7 +300,8 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
                 "log2(load_scale)": np.log2(g["load_scale"].to_numpy(float))}
         for lvl in sorted(cm.unique())[1:]:
             cols[f"[{lvl}]"] = (cm == lvl).to_numpy(float)
-        for lvl in sorted(g["topology"].unique())[1:]:
+        topos = sorted(g["topology"].unique(), key=topology_key)  # reference level: radial
+        for lvl in topos[1:]:
             cols[f"[{lvl}]"] = (g["topology"] == lvl).to_numpy(float)
         cols = {k: v for k, v in cols.items() if k == "intercept" or np.ptp(v) > 0}
         X = np.column_stack(list(cols.values()))
@@ -310,7 +315,7 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
         cov = xtx_inv @ (X.T * e**2) @ X @ xtx_inv * n / max(n - k, 1)  # HC1
         bse = np.sqrt(np.clip(np.diag(cov), 0, None))
         tcrit = stats.t.ppf(0.975, max(n - k, 1))
-        ref = f"{sorted(cm.unique())[0]} / {sorted(g['topology'].unique())[0]}"
+        ref = f"{sorted(cm.unique())[0]} / {topos[0]}"
         for name, b, se in zip(cols, beta, bse):
             out.append({"subset": "sym" if sym else "asym", "term": name, "effect_pct": 100 * (np.exp(b) - 1),
                         "ci95_lo_pct": 100 * (np.exp(b - tcrit * se) - 1),

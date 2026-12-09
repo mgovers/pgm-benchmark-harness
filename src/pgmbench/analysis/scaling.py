@@ -8,8 +8,8 @@
 2. Absolute cost model (indicative): per variant, the median time per measured (n, s) point is fitted with
    non-negative least squares on relative errors:
 
-       radial / light:  t = a + b*n + c*n*s
-       heavy:           t = a + b*n + c*n*s + b15*n^1.5 + c15*n^1.5*s
+       radial / lightly meshed:  t = a + b*n + c*n*s
+       heavily meshed:           t = a + b*n + c*n*s + b15*n^1.5 + c15*n^1.5*s
 
    Per-term ratios branch/main are shown only where both coefficients are clearly non-zero; they have no
    uncertainty attached and the heavy-mesh terms can be nearly collinear, so read them as a description, not
@@ -25,6 +25,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 from scipy.optimize import nnls
+
+from pgmbench.analysis.load import HEAVY
 
 PREDICT_AT = [(1_000, 1_000), (10_000, 1_000), (100_000, 1_000), (100_000, 10_000)]
 
@@ -114,7 +116,7 @@ def fit_all(reps: pd.DataFrame, ct: pd.DataFrame, column: str = "t") -> tuple[pd
     pts = pts.rename(columns={column: "value"})
     rows = []
     for (config, topo), g in pts.groupby(["config", "topology"]):
-        heavy = topo == "heavy"
+        heavy = topo == HEAVY
         res = {}
         for v, gv in g.groupby("variant"):
             n, s, t = (gv[k].to_numpy(float) for k in ("n_nodes", "scenarios", "value"))

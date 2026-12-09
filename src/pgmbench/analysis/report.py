@@ -14,7 +14,7 @@ from plotly.subplots import make_subplots
 
 from pgmbench import paths
 from pgmbench.analysis import scaling, stats
-from pgmbench.analysis.load import Campaign, batch_order, load
+from pgmbench.analysis.load import Campaign, batch_order, load, topology_key
 
 PCT = lambda r: 100 * (r - 1)  # noqa: E731
 METRIC_TEXT = {"wall": "wall-clock time of the Python API call (no logger registered)",
@@ -147,6 +147,8 @@ def fig_box(ct: pd.DataFrame, dim: str, margin: float, min_trials: int = stats.M
         order = batch_order(c["x"])
     elif dim in ("n_nodes", "load_scale"):
         order = sorted(c["x"].unique(), key=float)
+    elif dim == "topology":
+        order = sorted(c["x"].unique(), key=topology_key)
     else:
         order = sorted(c["x"].unique())
     fig = go.Figure()
@@ -183,8 +185,8 @@ def fig_ratio_vs_work(ct: pd.DataFrame, margin: float) -> go.Figure:
             fig.add_scatter(x=g["work"], y=g["pct"], mode="markers", name=name, legendgroup=name,
                             showlegend=i == 1,
                             marker={"color": color, "size": 6, "opacity": 0.7,
-                                    "symbol": g["topology"].map({"radial": "circle", "light": "diamond",
-                                                                 "heavy": "square"})},
+                                    "symbol": g["topology"].map({"radial": "circle", "lightly meshed": "diamond",
+                                                                 "heavily meshed": "square"})},
                             error_y={"type": "data", "symmetric": False, "array": PCT(g["ci90_hi"]) - g["pct"],
                                      "arrayminus": g["pct"] - PCT(g["ci90_lo"]), "thickness": 0.6, "width": 0},
                             text=g["label"], hovertemplate="%{text}<br>%{y:.2f}%<extra></extra>", row=1, col=i)
@@ -192,8 +194,8 @@ def fig_ratio_vs_work(ct: pd.DataFrame, margin: float) -> go.Figure:
             fig.add_hline(y=y, line={"dash": "dot", "color": "#555", "width": 1}, row=1, col=i)
     fig.update_xaxes(type="log", title="work = n_nodes x max(scenarios, 1)")
     fig.update_yaxes(title="% change", col=1)
-    fig.update_layout(title="Does the difference grow with problem size?<br><sup>circle radial, diamond light, "
-                            "square heavy; bars = 90% CI; see the trend table for the test</sup>", height=470)
+    fig.update_layout(title="Does the difference grow with problem size?<br><sup>circle radial, diamond lightly meshed, "
+                            "square heavily meshed; bars = 90% CI; see the trend table for the test</sup>", height=470)
     return fig
 
 
@@ -533,7 +535,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                      "keeps counting while Hyper-V deschedules the vCPU, so host-side preemption is not flagged.</p>")
     if camp.meta.get("harness") is None:
         parts.append("<p class=warn>This campaign was recorded by an older harness version (no worker code "
-                     "fingerprint). Its SE inputs had a wrong source-sensor sign and its light topology differed.</p>")
+                     "fingerprint). Its SE inputs had a wrong source-sensor sign and its lightly meshed topology differed.</p>")
     usable = stats.usable(ct)
     kpis = {"cases": len(camp.cases), "cases measured": int(camp.trials["case_id"].nunique()) if n_trials else 0,
             f"cases with ≥ {stats.MIN_TRIALS} trials": int((~ct["low_n"]).sum()) if len(ct) else 0,
