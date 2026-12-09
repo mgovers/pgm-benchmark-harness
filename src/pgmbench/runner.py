@@ -7,8 +7,16 @@ Design choices to suppress noise from other Windows processes rather than wait f
   child, so placement is applied to (and verified on) the real interpreter process reported by the worker.
   The controller/REST server is kept off that physical core at below-normal priority. Limitation: Windows
   gives no way to reserve the SMT sibling of the benchmark core; other processes may still run there;
-* paired design: within a trial the variants alternate per repetition in ABBA order (random first variant),
-  so slow drifts and bursts of background load hit both variants nearly equally;
+* paired design: within a trial the variants alternate per repetition, in ABBA order (legacy plans) or in a
+  fresh random permutation of the slots per round (``order = "random"``: no fixed pattern that branch
+  predictors, caches or frequency governors could lock on to), so slow drifts and bursts of background load
+  hit all variants nearly equally;
+* internal A/A control (``control = true``): a third slot runs the baseline build in its own process in every
+  trial; its ratio to the baseline slot measures the bias of the setup itself, checked after every pass;
+* adaptive trials (``adaptive = true``): after the base passes, every case gets the number of trials its cost
+  bucket needs for a CI half-width of ``target_ci`` (spread pooled over the bucket's cases and over A/B and
+  A/A; see stats.planned_trials), cheapest first. Never the direction of an effect, the comparison, or (to a
+  good approximation) the case's own results decide how often it is measured;
 * many short trials spread over the night (passes) instead of many repetitions in one go; the analysis uses
   per-trial paired ratios as the unit, so a noisy period affects a few trials rather than a whole case;
 * breadth-first passes: every case gets measured once before any case is measured twice, so stopping
@@ -39,7 +47,7 @@ from pgmbench.build import (ACTIVE_FILE, aa_env_name, check_variant_name, ensure
 from pgmbench.plan import Plan, dominates, expand, load_plan, pass_order, plan_from_raw
 from pgmbench.store import SCHEMA_VERSION, Store, now
 
-VARIANTS = ("main", "branch")
+VARIANTS = ("main", "branch")  # the A/B pair; plan.slots adds 'control' for campaigns with an internal A/A
 WORKER_FILES = ("main.py", "gridgen.py")
 
 
@@ -298,7 +306,8 @@ class Runner:
                 raise ValueError("baseline and candidate are the same variant: use aa for an A/A control")
             busy_check(new_plan)
             slot_envs = new_plan.slot_envs
-            if new_plan.aa:
+            slots = new_plan.slots
+            if new_plan.aa or (new_plan.control and slot_envs["control"] == aa_env_name(new_plan.baseline)):
                 ensure_aa_env(new_plan.baseline)
         else:
             peek = Store(db_path, read_only=True)
@@ -308,14 +317,16 @@ class Runner:
                 peek.close()
             stored_plan_obj = plan_from_raw(stored) if stored else Plan(name="?")
             slot_envs = stored_plan_obj.slot_envs
-            if stored_plan_obj.aa:
+            slots = stored_plan_obj.slots
+            if stored_plan_obj.aa or (stored_plan_obj.control and
+                                      slot_envs["control"] == aa_env_name(stored_plan_obj.baseline)):
                 ensure_aa_env(stored_plan_obj.baseline)
             if baseline is not None and baseline != stored_plan_obj.baseline or \
                     candidate is not None and candidate != stored_plan_obj.candidate:
                 raise ValueError(f"campaign {campaign!r} compares {stored_plan_obj.baseline} vs "
                                  f"{stored_plan_obj.candidate}; the pairing cannot change on resume")
-        builds = {slot: info | {"env": env} for slot, (env, info) in
-                  zip(VARIANTS, ((e, load_build_infos([e])[e]) for e in (slot_envs[v] for v in VARIANTS)))}
+        builds = {slot: load_build_infos([slot_envs[slot]])[slot_envs[slot]] | {"env": slot_envs[slot]}
+                  for slot in slots}
         build_key = {v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]}  # env follows from the frozen plan
                      for v, b in builds.items()}
         harness = harness_fingerprint()
@@ -374,20 +385,21 @@ class Runner:
                 pass
 
     def _spawn(self, bench_cpu, slot_envs: dict[str, str], attempts: int = 3) -> dict:
+        """One worker per slot (in slot_envs order), all pinned to the benchmark CPU."""
         last: Exception | None = None
         for _ in range(attempts):
             for w in self.workers.values():
                 w.kill()
             self.workers = {}
             try:
-                self.workers = {v: Worker(v, bench_cpu, slot_envs[v]) for v in VARIANTS}
+                self.workers = {v: Worker(v, bench_cpu, env) for v, env in slot_envs.items()}
                 hello = {v: w.hello() for v, w in self.workers.items()}
                 current = harness_fingerprint()  # also on every respawn: the code on disk may have changed
                 if any(h["worker_files"] != current for h in hello.values()) or \
                         any(h["worker_files"] != self._harness for h in hello.values()):
                     raise RuntimeError(f"worker code changed since the run started: "
                                        f"{[h['worker_files'] for h in hello.values()]} != {self._harness}")
-                if hello["main"]["numpy_version"] != hello["branch"]["numpy_version"]:
+                if len({h["numpy_version"] for h in hello.values()}) > 1:
                     raise RuntimeError(f"numpy differs between variant envs: {hello}")
                 return hello
             except (WorkerDied, TimeoutError, OSError) as e:
@@ -424,6 +436,7 @@ class Runner:
         try:
             hello = self._spawn(bench_cpu, plan.slot_envs)
             self._set(state="running", campaign=campaign, plan=plan.name, aa=plan.aa, slots=plan.slot_envs,
+                      order=plan.order, adaptive=plan.adaptive, aa_check=store.get_meta("aa_check"),
                       session=session, bench_cpu=bench_cpu,
                       n_cases=len(cases), passes=plan.passes if plan.passes > 0 else "unlimited",
                       workers={v: {"pid": h["pid"], **h["placement"]} for v, h in hello.items()},
@@ -434,7 +447,7 @@ class Runner:
         finally:
             _clear_active()
             store.end_session(session, reason)
-            self._set(state="finished" if reason in ("plan complete", "nothing left to run") else
+            self._set(state="finished" if reason.startswith(("plan complete", "nothing left to run")) else
                       ("error" if reason == "error" else "stopped"),
                       end_reason=reason, current=None, ended_at=now(), **store.counts())
 
@@ -480,8 +493,101 @@ class Runner:
             # every case of the plan is skipped (crashed / dominated): stop instead of spinning through empty passes
             if ran == 0 and all(self._skip(store, cases, c) for c in order):
                 return "nothing left to run"
+            if ran:
+                self._aa_check(store, plan)
             pass_idx += 1
+        if plan.adaptive:
+            return self._adaptive(store, plan, cases, session, bench_cpu, stop_dt, pass_idx)
         return "plan complete"
+
+    def _run_case(self, store, plan, case, pass_idx, session, bench_cpu, crashes) -> str | None:
+        """One trial with crash/timeout bookkeeping. Returns a stop reason when the run must end."""
+        try:
+            self._trial(store, plan, case, pass_idx, session, bench_cpu)
+        except Cancelled:
+            return "cancelled"
+        except (WorkerDied, TimeoutError, WorkerError, OSError) as e:
+            if self.stop_mode:
+                return "cancelled"
+            crashes[case["id"]] = crashes.get(case["id"], 0) + 1
+            self._set(last_error=f"{case['id']}: {e}"[:1000])
+            store.save_trial({"case_id": case["id"], "pass_idx": pass_idx, "session_id": session,
+                              "status": "error", "started_at": now(), "note": f"{type(e).__name__}: {e}"[:500]}, [])
+            if isinstance(e, TimeoutError):
+                store.prune(case["id"], f"timeout: {e}"[:300])
+            elif crashes[case["id"]] >= 2:
+                store.prune(case["id"], f"crash: {e}"[:300])
+            self._spawn(bench_cpu, plan.slot_envs)
+        return None
+
+    def _adaptive(self, store, plan, cases, session, bench_cpu, stop_dt, first_round: int) -> str:
+        """Extra rounds for cases that have fewer trials than planned (see _adaptive_needs). Round k uses pass
+        index first_round + k. On resume the plan is recomputed, so a case may be filled into an earlier round
+        index than in an uninterrupted run (harmless: pass indices only keep trials unique)."""
+        crashes: dict[str, int] = store.crash_counts()
+        by_id = {c["id"]: c for c in cases}
+        pass_idx = first_round
+        ran_in_round = False
+        while True:
+            done = store.done_keys()
+            need = [by_id[cid] for cid in self._adaptive_needs(store, plan)
+                    if cid in by_id and (cid, pass_idx) not in done and not self._skip(store, cases, by_id[cid])]
+            if not need:
+                if any(k[1] == pass_idx for k in done):  # this round is finished: recompute for the next one
+                    if ran_in_round:
+                        self._aa_check(store, plan)
+                    ran_in_round = False
+                    pass_idx += 1
+                    continue
+                return "plan complete (adaptive: every case has its planned trials)"
+            for i, case in enumerate(need):
+                if (r := self._stop_reason(stop_dt)):
+                    return r
+                self._set(pass_idx=pass_idx, phase="adaptive", pass_done=i, pass_total=len(need),
+                          current=case["id"], trial_started=time.time())
+                if (r := self._run_case(store, plan, case, pass_idx, session, bench_cpu, crashes)):
+                    return self._stop_reason(stop_dt) or r
+                ran_in_round = True
+                self._set(**store.counts())
+                if plan.cooldown_s:
+                    time.sleep(plan.cooldown_s)
+
+    def _adaptive_needs(self, store, plan) -> list[str]:
+        """Case ids that get another trial: fewer trials than planned for their cost bucket (all trials count,
+        errors included, so a failing case cannot loop past max_trials), cheap enough, and comparable (cases
+        with an iteration / result mismatch are not tested, so more trials would not help). Cheapest first."""
+        from pgmbench.analysis import load as aload
+        from pgmbench.analysis.stats import Settings, planned_trials
+
+        camp = aload.load(store.path.parent.name)
+        pairs = [("branch", "main")] + ([("control", "main")] if plan.control else [])
+        plan_t = planned_trials(camp, Settings(), pairs, plan.target_ci, plan.max_trials)
+        comp = dict(zip(camp.comparable["case_id"], camp.comparable["comparability"])) \
+            if len(camp.comparable) else {}
+        out = [cid for cid, row in plan_t.iterrows()
+               if row["trials_all"] < row["planned"] and row["cost"] <= plan.adaptive_max_cost
+               and comp.get(cid, "comparable") == "comparable"]
+        return sorted(out, key=lambda c: (plan_t.at[c, "cost"], c))
+
+    def _aa_check(self, store, plan) -> None:
+        """Internal A/A bias check (control vs main), stored per check in meta 'aa_checks' and shown in status."""
+        if not plan.control:
+            return
+        try:
+            import dataclasses
+
+            from pgmbench.analysis import load as aload
+            from pgmbench.analysis.stats import Settings, aa_bias, case_table
+
+            s = Settings()
+            camp = aload.load(store.path.parent.name)
+            ct, _, _ = case_table(camp, dataclasses.replace(s, pair=("control", "main")))
+            res = aa_bias(ct, s) | {"at": now(), "trials": int((camp.trials["status"] == "complete").sum())}
+        except Exception as e:  # noqa: BLE001 - a failing check must not stop the benchmark
+            res = {"at": now(), "status": f"check failed: {type(e).__name__}: {e}"[:300]}
+        store.set_meta("aa_check", res)
+        store.set_meta("aa_checks", (store.get_meta("aa_checks") or []) + [res])
+        self._set(aa_check=res)
 
     @staticmethod
     def _skip(store: Store, cases: list[dict], case: dict) -> bool:
@@ -523,7 +629,7 @@ class Runner:
         self._check_cancel()
         trial = {"case_id": case["id"], "pass_idx": pass_idx, "session_id": session, "started_at": started,
                  "fingerprint": fps["main"]}
-        if fps["main"] != fps["branch"]:
+        if len(set(fps.values())) > 1:
             trial.update(status="error", note=f"input fingerprint mismatch between variants {fps}")
             store.save_trial(trial, [])
             return
@@ -535,20 +641,17 @@ class Runner:
 
         rep_timeout = max(60.0, plan.max_rep_seconds * plan.rep_timeout_factor)
         if case["id"] not in store.validated():
-            for v, w in self.workers.items():
+            for v, w in ((v, self.workers[v]) for v in VARIANTS):  # control = baseline build: not validated again
                 val = w.call({"cmd": "validate", "samples": plan.validate_samples},
                              timeout=rep_timeout * (plan.validate_samples + 2))
                 store.save_validation(case["id"], v, val)
                 self._check_cancel()
 
-        # balanced order: the first variant alternates between passes of a case (start seeded by the case),
-        # so a first-mover / warm-cache effect cancels over pairs of trials instead of by chance
-        first = VARIANTS[(zlib.crc32(f"{plan.seed}-{case['id']}".encode()) + pass_idx) % 2]
-        second = VARIANTS[1] if first == VARIANTS[0] else VARIANTS[0]
-        trial["first_variant"] = first
+        rounds = _rep_orders(plan, case["id"], pass_idx, plan.warmup + plan.reps + plan.core_reps)
+        trial["first_variant"] = rounds[plan.warmup][0]
 
-        for _ in range(plan.warmup):
-            for v in (first, second):
+        for k in range(plan.warmup):
+            for v in rounds[k]:
                 self.workers[v].call({"cmd": "rep"}, timeout=rep_timeout)
                 self._check_cancel()
 
@@ -556,11 +659,11 @@ class Runner:
         core: list[dict] = []
         seq = 0
         for rep in range(plan.reps):
-            for v in ((first, second) if rep % 2 == 0 else (second, first)):  # ABBA...
+            for v in rounds[plan.warmup + rep]:
                 ms.append(self._rep(v, seq, rep, rep_timeout, bench_cpu, core=False))
                 seq += 1
         for rep in range(plan.core_reps):
-            for v in ((first, second) if rep % 2 == 0 else (second, first)):
+            for v in rounds[plan.warmup + plan.reps + rep]:
                 core.append(self._rep(v, seq, rep, rep_timeout, bench_cpu, core=True))
                 seq += 1
 
@@ -572,21 +675,49 @@ class Runner:
 
         # boundary detection on the MEDIAN rep per variant (a single noisy rep must not prune a case)
         med = [statistics.median((m.get("init_wall") or 0) + (m.get("calc_wall") or 0)
-                                 for m in ms if m["variant"] == v and not m.get("error")) for v in VARIANTS
-               if any(m["variant"] == v and not m.get("error") for m in ms)]
+                                 for m in ms if m["variant"] == v and not m.get("error")) for v in plan.slots
+               if any(m["variant"] == v and not m.get("error") for m in ms)]  # all slots
         if med and max(med) > plan.max_rep_seconds:
             store.prune(case["id"], f"too_slow: median rep {max(med):.2f}s > {plan.max_rep_seconds}s "
                                     "(measured, kept; dominating cases skipped)")
         self._set(last_trial=_trial_summary(case["id"], ms))
 
 
+def _rep_orders(plan: Plan, case_id: str, pass_idx: int, rounds: int) -> list[tuple[str, ...]]:
+    """Slot order per round (warmup, reps, core reps) of one trial, deterministic per (seed, case, pass).
+    abba (2 slots only): the first slot alternates between passes of a case (start seeded by the case), then
+    AB BA AB ... within the trial. random: a random permutation of all slots per round. With 3+ slots a round
+    never starts with the slot that ended the previous one: a rep directly after a rep of the same process runs
+    measurably faster (warm caches), so back-to-back repeats would add noise. With 2 slots that rule would force
+    strict alternation (a fixed pattern again), so there every permutation is allowed."""
+    slots = plan.slots
+    if plan.order == "random":
+        rng = random.Random(f"{plan.seed}-{case_id}-{pass_idx}-order")
+        out: list[tuple[str, ...]] = []
+        for _ in range(rounds):
+            perm = tuple(rng.sample(slots, len(slots)))
+            while len(slots) > 2 and out and perm[0] == out[-1][-1]:
+                perm = tuple(rng.sample(slots, len(slots)))
+            out.append(perm)
+        return out
+    if len(slots) != 2:
+        raise ValueError("order 'abba' supports two slots only; use order = 'random' with control = true")
+    first = VARIANTS[(zlib.crc32(f"{plan.seed}-{case_id}".encode()) + pass_idx) % 2]
+    second = VARIANTS[1] if first == VARIANTS[0] else VARIANTS[0]
+    warm = [(first, second)] * plan.warmup
+    timed = [((first, second) if r % 2 == 0 else (second, first)) for r in range(plan.reps)]
+    core = [((first, second) if r % 2 == 0 else (second, first)) for r in range(plan.core_reps)]
+    return warm + timed + core
+
+
 def _trial_summary(case_id: str, ms: list[dict]) -> dict:
     out = {"case": case_id}
-    for v in VARIANTS:
+    for v in sorted({m["variant"] for m in ms}):
         tot = [(m.get("init_wall") or 0) + (m.get("calc_wall") or 0) for m in ms if m["variant"] == v and not m.get("error")]
         out[f"{v}_median_s"] = statistics.median(tot) if tot else None
-    if out.get("main_median_s") and out.get("branch_median_s"):
-        out["branch/main"] = round(out["branch_median_s"] / out["main_median_s"], 4)
+    for v in ("branch", "control"):
+        if out.get("main_median_s") and out.get(f"{v}_median_s"):
+            out[f"{v}/main"] = round(out[f"{v}_median_s"] / out["main_median_s"], 4)
     return out
 
 
@@ -607,7 +738,7 @@ def _clear_active() -> None:
 
 
 def busy_check(plan: Plan) -> None:
-    for name in (plan.baseline, plan.candidate):
+    for name in (plan.baseline, plan.candidate, plan.control_env or plan.baseline):
         check_variant_name(name)
 
 

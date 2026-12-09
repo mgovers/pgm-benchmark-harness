@@ -65,6 +65,8 @@ class Settings:
     # preliminary: cases enter aggregates, models and plots from 1 trial on (per-case tests still need
     # MIN_TRIALS). Descriptive only, written to report-prelim*.html.
     preliminary: bool = False
+    # comparison (numerator slot, denominator slot): A/B = ("branch", "main"); internal A/A = ("control", "main")
+    pair: tuple[str, str] = ("branch", "main")
 
     @property
     def plot_min_trials(self) -> int:
@@ -102,14 +104,18 @@ def screen_noise(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
 
 def trial_ratios(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
     """One row per completed trial: per-variant median of the usable reps and the paired log-ratio."""
-    r = reps[reps["use"]]
+    num, den = s.pair
+    empty = pd.DataFrame(columns=["trial_id", "case_id", "pass_idx", "main", "branch", "log_ratio", "started"])
+    r = reps[reps["use"] & reps["variant"].isin(s.pair)]
     if r.empty:
-        return pd.DataFrame(columns=["trial_id", "case_id", "pass_idx", "main", "branch", "log_ratio", "started"])
+        return empty
     med = r.pivot_table(index=["trial_id", "case_id", "pass_idx"], columns="variant", values=s.column,
                         aggfunc="median")
-    med = med.dropna(subset=[c for c in ("main", "branch") if c in med.columns]).reset_index()
-    if not {"main", "branch"} <= set(med.columns):
-        return pd.DataFrame(columns=["trial_id", "case_id", "pass_idx", "main", "branch", "log_ratio", "started"])
+    if not {num, den} <= set(med.columns):
+        return empty
+    # columns 'main' / 'branch' always mean denominator / numerator of the comparison
+    med = med[[den, num]].dropna().reset_index().rename(columns={den: "main", num: "branch"})
+    med.columns.name = None
     med["log_ratio"] = np.log(med["branch"] / med["main"])
     med["started"] = med["trial_id"].map(reps.groupby("trial_id")["started"].min())
     return med
@@ -205,8 +211,8 @@ def case_table(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
         ct[col] = ct["case_id"].map(comp[col]) if col in comp else np.nan
     ct["noisy_frac"] = ct["case_id"].map(reps.groupby("case_id")["noisy"].mean())
     medt = reps[reps["use"]].groupby(["case_id", "variant"])["t"].median().unstack()
-    ct["main_s"] = ct["case_id"].map(medt.get("main"))
-    ct["branch_s"] = ct["case_id"].map(medt.get("branch"))
+    ct["main_s"] = ct["case_id"].map(medt.get(s.pair[1]))
+    ct["branch_s"] = ct["case_id"].map(medt.get(s.pair[0]))
 
     # BH within each comparability class, over trial-level cases only
     for col in ("q_regression", "q_improvement", "q_equivalence"):
@@ -310,3 +316,119 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
                         "ci95_lo_pct": 100 * (np.exp(b - tcrit * se) - 1),
                         "ci95_hi_pct": 100 * (np.exp(b + tcrit * se) - 1), "cases": n, "reference": ref})
     return pd.DataFrame(out)
+
+
+# ---------------------------------------------------------------------------------- internal A/A and blinding
+def slots_in(camp) -> list[str]:
+    src = camp.reps
+    return sorted(src["variant"].unique()) if src is not None and len(src) else []
+
+
+def aa_bias(ct_aa: pd.DataFrame, s: Settings) -> dict:
+    """On-the-fly bias check from the internal A/A comparison (control vs main, same build). Any systematic
+    difference is a bias of the setup (slot, process, order), not of the code: it shows up as (a) a cross-case
+    mean A/A ratio away from 1 and (b) more significant A/A verdicts than the FDR allows."""
+    c = ct_aa[~ct_aa["low_n"] & ct_aa["ratio"].notna()] if len(ct_aa) else ct_aa
+    if c is None or len(c) < MIN_TRIALS:
+        return {"cases": 0 if c is None else len(c), "status": "too few cases"}
+    res = summarize(np.log(c["ratio"].to_numpy()), s)
+    sig = c["verdict"].isin(["regression", "possible regression", "improvement", "possible improvement"])
+    flags, warnings = [], []
+    d = np.log1p(s.margin / 2)  # half the margin: a setup bias this large would visibly shift A/B verdicts
+    lo, hi = res.get("ci90_lo", 1), res.get("ci90_hi", 1)
+    shift = f"mean A/A ratio {100 * (res['ratio'] - 1):+.2f}% (90% CI {100 * (lo - 1):+.2f} to {100 * (hi - 1):+.2f}%)"
+    if lo > np.exp(d) or hi < np.exp(-d):
+        flags.append(f"systematic A/A shift beyond +/-{100 * (np.exp(d) - 1):.1f}%: {shift}")
+    elif lo > 1 or hi < 1:  # significant but small: A/B effects of this size are suspect
+        warnings.append(f"small but significant A/A shift: {shift}")
+    # with BH at alpha the expected number of false discoveries is small; > max(2, alpha * cases) is suspicious
+    if sig.sum() > max(2, s.alpha * len(c)):
+        flags.append(f"{int(sig.sum())} of {len(c)} A/A cases significant (expected <= {max(2, s.alpha * len(c)):.0f})")
+    hw = 100 * (np.sqrt(c["ci90_hi"] / c["ci90_lo"]) - 1)
+    status = "bias suspected" if flags else ("shift" if warnings else "ok")
+    return {"cases": int(len(c)), "mean_ratio": res.get("ratio"), "ci90_lo": lo, "ci90_hi": hi,
+            "significant": int(sig.sum()), "median_ci90_halfwidth_pct": float(np.median(hw)) if len(hw) else None,
+            "status": status, "flags": flags + warnings}
+
+
+def order_effects(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
+    """Position and carry-over effects, from the measurement sequence of each trial. Each usable rep is
+    expressed relative to the median of its slot in its trial (log), then averaged per position within the
+    round (0 = measured first) and per predecessor slot (the slot measured directly before it; 'start' for the
+    first rep of a trial). With a random order these effects average out of the ratios; with a fixed pattern a
+    non-zero effect biases them. Shown per slot; values in percent."""
+    if reps.empty or "seq" not in reps:
+        return pd.DataFrame()
+    # position and predecessor from the full sequence (dropped reps still ran), then keep the usable reps.
+    # 'start' = first timed rep of the trial (it follows the untimed warmup round)
+    allr = reps.sort_values(["trial_id", "seq"])
+    position = allr.groupby(["trial_id", "rep"]).cumcount()
+    predecessor = allr.groupby("trial_id")["variant"].shift(1).fillna("start")
+    r = allr[allr["use"]].copy()
+    if r.empty:
+        return pd.DataFrame()
+    col = s.column
+    r["dev"] = np.log(r[col] / r.groupby(["trial_id", "variant"])[col].transform("median"))
+    r["position"] = position.loc[r.index]
+    r["predecessor"] = predecessor.loc[r.index]
+    rows = []
+    for kind in ("position", "predecessor"):
+        for (slot, val), g in r.groupby(["variant", kind]):
+            x = g["dev"].to_numpy()
+            se = np.std(x, ddof=1) / np.sqrt(len(x)) if len(x) > 1 else np.nan
+            rows.append({"effect": kind, "slot": slot, "value": str(val), "reps": len(x),
+                         "mean_dev_pct": 100 * float(np.mean(x)), "se_pct": 100 * float(se)})
+    return pd.DataFrame(rows)
+
+
+def planned_trials(camp, s: Settings, pairs: list[tuple[str, str]], target_ci: float, max_trials: int,
+                   min_trials: int = MIN_TRIALS, min_bucket: int = 8) -> pd.DataFrame:
+    """Adaptive allocation: trials each case should get. Cases are bucketed by estimated cost per rep (one bucket
+    per decade, merged downwards until it holds `min_bucket` measured cases); per bucket the per-trial SD of the
+    log-ratio is pooled (root mean variance) over its cases and over all comparisons, and the bucket needs
+    n = (t_0.95(n-1) * sd / ln(1 + target_ci))^2 trials, between min_trials and max_trials.
+
+    Why pooled: stopping a case when *its own* sample SD happens to be small selects under-estimated SDs and
+    inflates its false-positive rate (simulated: ~5% -> ~7.5% at sd ~ target). With an SD pooled over many cases
+    a single case barely moves its own allocation, and A/B and A/A are treated alike (blind to the comparison and
+    to the direction of any effect). Noise depends mainly on the run time, hence buckets by cost."""
+    import dataclasses
+
+    out = camp.trials.groupby("case_id").size().rename("trials_all").to_frame()
+    cost = camp.cases.set_index("case_id")["est_cost"]
+    out["cost"] = cost.reindex(out.index)
+    var = []
+    for num, den in pairs:
+        ss = dataclasses.replace(s, pair=(num, den))
+        if not len(camp.reps):
+            break
+        tr = trial_ratios(screen_noise(camp.reps, ss), ss)
+        g = tr.groupby("case_id")["log_ratio"]
+        v = g.var(ddof=1)[g.count() >= 2]
+        var.append(v.rename(f"{num}/{den}"))
+    v = pd.concat(var, axis=1).mean(axis=1) if var else pd.Series(dtype=float)  # mean variance over comparisons
+    decade = np.floor(np.log10(cost.clip(lower=1))).astype(int)
+    out["bucket"] = decade.reindex(out.index)
+    measured = decade.reindex(v.index)
+    sd_by_bucket = {}
+    for b in sorted(decade.unique()):
+        lo = b
+        while lo > decade.min() and (measured.between(lo, b)).sum() < min_bucket:
+            lo -= 1  # merge with cheaper buckets (noisier: errs on the side of more trials)
+        vv = v[measured.between(lo, b)]
+        if len(vv) < 2:
+            vv = v  # too little data: pool over everything
+        sd_by_bucket[b] = float(np.sqrt(vv.mean())) if len(vv) else np.nan
+    out["pooled_sd"] = out["bucket"].map(sd_by_bucket)
+    d = np.log1p(target_ci)
+
+    def need(sd: float) -> int:
+        if not np.isfinite(sd):
+            return max_trials
+        for n in range(min_trials, max_trials + 1):
+            if stats.t.ppf(1 - s.alpha, n - 1) * sd / np.sqrt(n) <= d:
+                return n
+        return max_trials
+
+    out["planned"] = out["pooled_sd"].map(need)
+    return out

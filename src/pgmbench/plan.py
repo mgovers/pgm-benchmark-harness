@@ -40,7 +40,9 @@ ITERATIVE = {("pf", "newton_raphson"), ("pf", "iterative_current"), ("se", "iter
 
 PLAN_KEYS = ("seed", "reps", "core_reps", "warmup", "passes", "cooldown_s", "max_rep_seconds",
              "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at", "aa",
-             "baseline", "candidate")
+             "baseline", "candidate", "control", "control_env", "order", "adaptive", "max_trials",
+             "target_ci", "adaptive_max_cost")
+ORDERS = ("abba", "random")
 
 
 @dataclass
@@ -60,6 +62,21 @@ class Plan:
     aa: bool = False  # A/A control: the 'branch' slot runs the baseline build too (calibrates false positives)
     baseline: str = "main"  # variant (configs/variants.toml) measured in slot 'main'
     candidate: str = "branch"  # variant measured in slot 'branch'
+    # internal A/A control: a third slot 'control' runs the baseline build in its own process in every trial, so
+    # each trial yields an A/B ratio (branch/main) and an A/A ratio (control/main) under identical conditions
+    control: bool = False
+    control_env: str | None = None  # env for the control slot (default: Windows <baseline>-aa copy, WSL baseline)
+    # rep order within a trial: "abba" (legacy: alternating pairs) or "random" (a fresh seeded random permutation
+    # of the slots per round: no fixed pattern a branch predictor / cache / frequency governor can lock on to)
+    order: str = "abba"
+    # adaptive trials: after `passes` full passes, every case gets the number of trials its *cost bucket* needs
+    # for a 90% CI half-width of `target_ci`, cheapest first, up to `max_trials`. The spread per bucket is pooled
+    # over many cases and over A/B and A/A, so a case's own results hardly influence how often it is measured
+    # (blind to direction, to the comparison, and nearly to the case itself).
+    adaptive: bool = False
+    max_trials: int = 12
+    target_ci: float = 0.02
+    adaptive_max_cost: float = 2e6  # estimated us per rep above which a case gets no extra trials
     dims: dict = field(default_factory=dict)
     methods: dict = field(default_factory=lambda: dict(ALL_METHODS))
     raw: dict = field(default_factory=dict)
@@ -69,10 +86,29 @@ class Plan:
         return self.passes <= 0
 
     @property
+    def slots(self) -> tuple[str, ...]:
+        return ("main", "branch", "control") if self.control else ("main", "branch")
+
+    @property
     def slot_envs(self) -> dict[str, str]:
         """Measurement slot -> variant build. Slots keep their names ('main' = baseline, 'branch' =
-        candidate) so the analysis is identical for every pairing."""
-        return {"main": self.baseline, "branch": f"{self.baseline}-aa" if self.aa else self.candidate}
+        candidate, 'control' = baseline again) so the analysis is identical for every pairing."""
+        out = {"main": self.baseline, "branch": f"{self.baseline}-aa" if self.aa else self.candidate}
+        if self.control:
+            out["control"] = self.control_env or default_control_env(self.baseline)
+        return out
+
+
+def default_control_env(baseline: str) -> str:
+    """Windows: the byte-identical file copy envs/<baseline>-aa (separate DLL pages, like A/B). WSL: the baseline
+    env itself, in its own process (copies are not implemented there; use control_env for an independent build)."""
+    from pgmbench.build import aa_env_name, load_build_infos
+
+    try:
+        platform = load_build_infos([baseline])[baseline]["platform"]
+    except FileNotFoundError:
+        platform = "windows"
+    return aa_env_name(baseline) if platform == "windows" else baseline
 
 
 def _apply(plan: Plan, raw: dict) -> Plan:
@@ -88,11 +124,23 @@ def _apply(plan: Plan, raw: dict) -> Plan:
     check_variant_name(plan.candidate)
     if plan.baseline == plan.candidate and not plan.aa:
         raise ValueError("baseline and candidate are the same variant: use aa = true for an A/A control")
+    if plan.aa and plan.control:
+        raise ValueError("aa (whole-campaign A/A) and control (internal A/A slot) exclude each other")
+    if plan.control_env is not None:
+        check_variant_name(plan.control_env)
+    if plan.order not in ORDERS:
+        raise ValueError(f"order must be one of {ORDERS}")
+    if plan.control and plan.order != "random":
+        raise ValueError('control = true needs order = "random" (the ABBA pattern is defined for two slots)')
+    if plan.adaptive and plan.passes <= 0:
+        raise ValueError("adaptive needs a finite number of base passes (passes >= 3)")
+    if plan.adaptive and (plan.max_trials < max(plan.passes, 3) or not 0 < plan.target_ci < 1):
+        raise ValueError("adaptive: max_trials must be >= passes (and >= 3) and 0 < target_ci < 1")
     if plan.reps < 3:
         raise ValueError("reps must be >= 3")
     if plan.core_reps not in (0,) and plan.core_reps < 3:
         raise ValueError("core_reps must be 0 or >= 3")
-    if plan.reps % 2 == 0 or (plan.core_reps and plan.core_reps % 2 == 0):
+    if plan.order == "abba" and (plan.reps % 2 == 0 or (plan.core_reps and plan.core_reps % 2 == 0)):
         raise ValueError("reps and core_reps must be odd: ABAB.. pairs with alternating order then give both "
                          "variants the same number of reps that directly follow a rep of the same variant")
     plan.dims = raw["dims"]
@@ -209,7 +257,7 @@ def dominates(big: dict, small: dict) -> bool:
 def estimate_hours(plan: Plan, cases: list[dict]) -> tuple[float, float]:
     """(hours per pass, one-off validation hours in pass 1)."""
     per_rep = sum(c["cost"] for c in cases) * SECONDS_PER_UNIT
-    per_pass = per_rep * (plan.warmup + plan.reps + plan.core_reps) * 2 + len(cases) * plan.cooldown_s
+    per_pass = per_rep * (plan.warmup + plan.reps + plan.core_reps) * len(plan.slots) + len(cases) * plan.cooldown_s
     validation = 0.0
     for c in cases:
         if c["batch"] == "init":

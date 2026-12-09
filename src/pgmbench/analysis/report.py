@@ -303,6 +303,52 @@ def aa_summary(ct: pd.DataFrame, s: stats.Settings) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
+    """Internal A/A: control vs main (both the baseline build, separate processes) in the same trials as A/B."""
+    import dataclasses
+
+    sa = dataclasses.replace(s, pair=("control", "main"))
+    ct_aa, _, reps_aa = stats.case_table(camp, sa)
+    out = ["<h2>Internal A/A control &mdash; <i>control</i> vs <i>main</i> (both the baseline build)</h2>"
+           "<p class=small>Measured in the same trials as the A/B comparison, with the same rules. There is no true "
+           "difference here: a cross-case shift or more significant cases than the FDR allows point to a bias of "
+           "the setup (slot, process, order), which would affect the A/B verdicts below in the same way. "
+           "The CI half-width is the resolution of this campaign.</p>"]
+    if ct_aa.empty:
+        return "".join(out) + "<p><i>no A/A trials yet</i></p>"
+    bias = stats.aa_bias(ct_aa, s)
+    if bias.get("status") == "ok":
+        out.append(f"<p><b>No significant A/A shift</b> over {bias['cases']} cases: mean A/A ratio "
+                   f"{_pct(bias['mean_ratio'])} {_ci(bias['ci90_lo'], bias['ci90_hi'])}, "
+                   f"{bias['significant']} significant A/A cases, median CI90 half-width "
+                   f"{bias['median_ci90_halfwidth_pct']:.2f}%.</p>")
+    elif bias.get("status") == "shift":
+        out.append("<p class=warn><b>Small A/A shift</b>: " + "; ".join(html.escape(f) for f in bias["flags"])
+                   + f" over {bias['cases']} cases. The setup itself favours one process by about this much: A/B "
+                   "differences of a similar size (and 'possible' verdicts) are not reliable.</p>")
+    elif bias.get("status") == "bias suspected":
+        out.append("<p class=warn><b>Bias suspected</b>: " + "; ".join(html.escape(f) for f in bias["flags"])
+                   + ". Treat A/B verdicts of a similar size with caution.</p>")
+    else:
+        out.append(f"<p><i>A/A check: {html.escape(str(bias.get('status')))}</i></p>")
+    aa = aa_summary(ct_aa, s)
+    out.append(_table(aa, "{:.3g}"))
+    hist = camp.meta.get("aa_checks") or []
+    if hist:
+        h = pd.DataFrame(hist)
+        out.append("<details><summary>A/A checks during the run (after every pass / adaptive round)</summary>"
+                   + _table(h[[c for c in ("at", "trials", "cases", "status", "mean_ratio", "ci90_lo", "ci90_hi",
+                                           "significant", "median_ci90_halfwidth_pct") if c in h.columns]], "{:.4g}")
+                   + "</details>")
+    sig = ct_aa[ct_aa["verdict"].isin(SIGNIFICANT)]
+    if len(sig):
+        out.append(f"<details><summary>{len(sig)} significant A/A cases (false discoveries)</summary>"
+                   + sig_table(sig.sort_values("ratio"), ["label"], "trials", "trials", s) + "</details>")
+    aa.to_csv(out_dir / "aa_summary.csv", index=False)
+    ct_aa.to_csv(out_dir / "aa_cases.csv", index=False)
+    return "".join(out)
+
+
 # ------------------------------------------------------------------ significance tables
 SIGNIFICANT = ["regression", "possible regression", "possible improvement", "improvement"]
 _DARK = {"regression", "improvement", "equivalent", "error"}
@@ -358,7 +404,7 @@ def _verdict_counts(g: pd.DataFrame) -> str:
 
 def significance_section(camp: Campaign, ct: pd.DataFrame, dims: pd.DataFrame, s: stats.Settings) -> str:
     """Readiness, headline decisions (sym/asym x calculation type), significant findings."""
-    out = ["<h2>Significance summary</h2>"]
+    out = ["<h2>Significance summary &mdash; A/B: candidate (<i>branch</i>) vs baseline (<i>main</i>)</h2>"]
     measured = ct if len(ct) else pd.DataFrame(columns=["low_n", "comparability", "trials"])
     comparable = measured[measured["comparability"] == "comparable"]
     tested = comparable[~comparable["low_n"]]
@@ -453,7 +499,21 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                  f"<b>{html.escape(str(camp.meta.get('plan', {}).get('plan', {}).get('name')))}</b> &middot; {btxt}"
                  f"<br>metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; margin ±{100 * s.margin:g}% &middot; "
                  f"FDR {100 * s.alpha:g}% (BH) &middot; noisy reps {'dropped' if s.drop_noisy else 'kept'}</p>")
-    is_aa = bool(camp.meta.get("plan", {}).get("plan", {}).get("aa", False))
+    plan_raw = camp.meta.get("plan", {}).get("plan", {})
+    is_aa = bool(plan_raw.get("aa", False))
+    has_control = "control" in builds
+    order = plan_raw.get("order", "abba")
+    adaptive = bool(plan_raw.get("adaptive", False))
+    role = {"main": "baseline", "branch": "baseline copy (A/A campaign)" if is_aa else "candidate",
+            "control": "baseline again, own process (internal A/A)"}
+    parts.append("<p class=small>Slots: " + " &middot; ".join(
+        f"<b>{v}</b> = {role.get(v, v)}" for v in builds) + f" &middot; rep order within a trial: <b>{order}</b>"
+        + (" (independent random permutation of the slots per round)" if order == "random" else
+           " (alternating pairs, first slot alternating between passes)")
+        + (f" &middot; <b>adaptive</b> trials: extra trials while a 90% CI half-width exceeds "
+           f"{100 * float(plan_raw.get('target_ci', 0.02)):g}%, up to {plan_raw.get('max_trials', 12)} trials per case, "
+           "cheapest cases first (blind: decided on the spread only, for A/B and A/A alike)" if adaptive else "")
+        + "</p>")
     if is_aa:
         parts.append("<p class=warn><b>A/A control campaign</b>: both slots ran the <b>baseline</b> build (separate "
                      "processes; the second slot uses a byte-identical file copy of its env). There is no true difference: every regression / improvement verdict "
@@ -486,6 +546,8 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                  f'<code>analysis{suffix}/</code>).</p>')
 
     dims = stats.dimension_table(ct, s) if len(ct) else pd.DataFrame()
+    if has_control:
+        parts.append(control_section(camp, s, out_dir))
     parts.append(significance_section(camp, ct, dims, s))
 
     a, d = f"{100 * s.alpha:g}%", f"{100 * s.margin:g}%"
@@ -564,7 +626,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                          "Slopes: % change of the branch/main ratio per decade. Interpolation only.</p>")
             parts.append(_table(trn))
             trn.to_csv(out_dir / "scaling_trend.csv", index=False)
-            coef, pts = scaling.fit_all(reps, ct, s.column)
+            coef, pts = scaling.fit_all(reps[reps["variant"].isin(s.pair)], ct, s.column)  # A/B slots only
             det.append("<h2>Absolute cost model (indicative)</h2><p class=small>"
                        + html.escape(scaling.__doc__.split("2. ")[1].split("Only comparable")[0].strip()) + "</p>")
             if not coef.empty:
@@ -613,6 +675,14 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
 
         det.append("<h2>Noise diagnostics</h2>")
         det.append(_fig_html(fig_noise(tr, reps, ct, s), first_det))
+        oe = stats.order_effects(reps, s)
+        det.append("<h3>Order effects</h3><p class=small>Each usable rep relative to the median of its slot in its "
+                   "trial (mean, in %, with standard error), by position within its round (0 = measured first) and "
+                   "by the slot measured directly before it. With a random order these effects average out of the "
+                   "ratios; with a fixed pattern (ABBA) a position or carry-over effect can bias them.</p>")
+        det.append(_table(oe, "{:.3g}"))
+        if len(oe):
+            oe.to_csv(out_dir / "order_effects.csv", index=False)
 
         ct.to_csv(out_dir / "cases.csv", index=False)
         dims.to_csv(out_dir / "dimensions.csv", index=False)

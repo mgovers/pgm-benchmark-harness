@@ -1,0 +1,39 @@
+# Full analysis with the internal A/A control, random rep order and adaptive trials.
+#
+# Same search space as overnight.toml. Every trial measures three slots: main (baseline), branch (candidate)
+# and control (the baseline build again, in its own process). control vs main is an A/A comparison under the
+# exact conditions of the A/B comparison; the runner checks it for bias after every pass (GET /status ->
+# aa_check) and the report shows it in its own section.
+#
+# Rep order: a random permutation of the slots per round (no fixed ABBA pattern), never the same slot twice in a
+# row. After `passes` full passes, cases whose 90% CI half-width (A/B or A/A) is above `target_ci` get extra
+# trials, cheapest first, up to `max_trials` per case; cases estimated above `adaptive_max_cost` microseconds per
+# rep get none (they are slow and already precise). The rule only looks at the spread, never at the direction
+# of an effect or at which comparison is the control.
+[plan]
+name = "full"
+reps = 3
+core_reps = 3
+warmup = 1
+passes = 3
+cooldown_s = 0.5
+max_rep_seconds = 10
+rep_timeout_factor = 15
+validate_samples = 32
+cost_budget = 3e6
+control = true
+order = "random"
+adaptive = true
+max_trials = 10
+target_ci = 0.02
+adaptive_max_cost = 2e5
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true, false]
+topology = ["radial", "light", "heavy"]
+n_nodes = [10, 100, 1000, 10000, 100000]
+batch = ["init", "single", 1, 10, 100, 1000, 10000]
+threading = [-1]
+load_scale = [1.0, 20.0]
+output = ["node"]

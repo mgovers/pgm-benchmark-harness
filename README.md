@@ -61,7 +61,8 @@ Plans (`configs/*.toml`):
 Plan keys: `reps` / `core_reps` (timed reps per variant per trial, without and with PGM's benchmark logger;
 odd numbers, see below),
 `warmup`, `passes`, `cooldown_s` (pause between trials), `max_rep_seconds`, `rep_timeout_factor`,
-`validate_samples`, `cost_budget` (µs per rep), `stop_at`; dimensions under `[dims]`.
+`validate_samples`, `cost_budget` (µs per rep), `stop_at`, `control` / `control_env`, `order`, `adaptive` /
+`max_trials` / `target_ci` / `adaptive_max_cost` (see below); dimensions under `[dims]`.
 
 ### A/A control
 
@@ -80,6 +81,48 @@ Everything else (ABAB order, pinning, validation) is identical to an A/B run. Th
 and an *A/A false discoveries and resolution* table: the share of cases with a significant verdict (BH controls
 each one-sided family at 5%, so expect at most about 10%, typically far less) and the median 90% CI half-width,
 i.e. the effect size this design can resolve per case with the number of trials collected.
+
+### Internal A/A control, random order and adaptive trials (`configs/full.toml`)
+
+A separate A/A campaign measures the setup's bias at another time than the A/B run. Three plan keys build the
+check into the A/B campaign itself:
+
+* `control = true`: every trial measures a third slot, **control**, which runs the baseline build again in its
+  own process: on Windows `envs/<baseline>-aa` (separate file copies), in WSL the baseline env itself (or any
+  variant named by `control_env`, e.g. the independent build `main-clang-b`). control vs main is an A/A comparison
+  under the exact conditions of the A/B comparison. After every pass (and adaptive round) the runner checks it
+  for bias: a cross-case mean A/A ratio whose 90% CI lies beyond ±half the margin, or more significant A/A cases
+  than the FDR allows. The result is in `GET /status` (`aa_check`) and in the campaign (`meta.aa_checks`). The
+  report has a separate *Internal A/A control* section above the A/B results, plus `aa_cases.csv` and
+  `aa_summary.csv`. Not combinable with `aa`.
+* `order = "random"`: within a trial, each round of reps (warmup, timed, core) runs the slots in a seeded random
+  permutation instead of the fixed AB BA AB pattern, so no fixed sequence can favour one slot (branch
+  predictors, caches, frequency governors). With three slots a round never starts with the slot that ended the
+  previous round: a rep directly after a rep of the same process runs measurably faster (warm caches, about 5%
+  on 10-node cases). With two slots every permutation is allowed, since that rule would force strict
+  alternation. The details page shows the **order effects** per slot: the mean deviation by position in the
+  round and by predecessor slot. `reps` need not be odd here.
+* `adaptive = true`: after `passes` full passes (≥ 3), every case gets the number of trials its **cost bucket**
+  needs for a 90% CI half-width of `target_ci`, between 3 and `max_trials`. Buckets are decades of the estimated
+  cost per rep, merged with cheaper ones until they hold ≥ 8 measured cases. The per-trial SD is pooled over the
+  bucket's cases and over A/B and A/A. Extra trials run one per case per round, cheapest first. Error trials count
+  too, so a failing case cannot loop. Cases with an iteration or result mismatch get none (they are not tested),
+  and neither do cases above `adaptive_max_cost` µs per rep (slow, and usually precise already). Small, cheap grids
+  are noisier and fast to repeat, so they get most of the extra trials. On the MSVC overnight data: 10 trials up to
+  1 ms per rep, about 4–5 for the slowest cases.
+
+  **Blind rule**: neither the sign or size of an effect nor the comparison (A/B or A/A) enters, and a case's own
+  results barely move its allocation. This matters: "repeat until significant" inflates false positives, and so,
+  less obviously, does "repeat until *this case's* CI is narrow enough", because it stops more often when the
+  case's sample SD happens to be under-estimated (simulated: one-sided 5% tests at 6.5–8%). Pooling the SD over a
+  bucket removes that selection. The internal A/A false-discovery rate measures whatever remains.
+
+Labels stay readable: `main` is always the baseline, `branch` the candidate and `control` the baseline again.
+The report header lists the slots with their roles, the order mode and the adaptive settings.
+
+```powershell
+uv run pgmbench serve --start full-gcc-1 --plan full --baseline main-gcc --candidate branch-gcc --exit-when-done
+```
 
 ### Other toolchains and commits (variants)
 
