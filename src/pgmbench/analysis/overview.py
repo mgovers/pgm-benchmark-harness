@@ -93,7 +93,10 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
 
     parts = [f"<h1>pgmbench overview: {html.escape(name)}</h1><p class=small>generated {gen} &middot; "
              f"{len(campaigns)} campaigns &middot; metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; "
-             f"margin ±{m:g}%</p>"]
+             f"margin ±{m:g}%"
+             # works when served by `pgmbench serve` (also from other devices); a no-op as a local file
+             f' &middot; <form method="post" action="/overview/{html.escape(name)}/refresh?metric={s.metric}'
+             '&redirect=true" style="display:inline"><button>refresh</button></form> (takes ~10 s, then reload)</p>']
 
     # progress
     rows = []

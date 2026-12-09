@@ -47,12 +47,26 @@ _LOCAL = {"127.0.0.1", "::1", "localhost", "testclient"}
 @app.middleware("http")
 async def _read_only_for_remote(request, call_next):
     """With --host 0.0.0.0 other devices can watch progress and reports, but only this machine may change
-    anything: every non-GET request (start, stop, refresh, shutdown) from a non-loopback client gets a 403."""
+    anything: every non-GET request (start, stop, shutdown, other refreshes) from a non-loopback client gets a
+    403. Exceptions, both bounded by the report job slot and its 5-minute limit: refreshing an existing
+    overview (its stored campaign list) and the preliminary report of the running campaign."""
     client = request.client.host if request.client else ""
-    if request.method not in ("GET", "HEAD", "OPTIONS") and client not in _LOCAL:
+    if request.method not in ("GET", "HEAD", "OPTIONS") and client not in _LOCAL and not _remote_ok(request):
         return JSONResponse({"detail": "read-only from other devices: start / stop / refresh only from the "
-                                       "benchmark machine itself"}, status_code=403)
+                                       "benchmark machine itself (except the overview refresh and the running "
+                                       "campaign's preliminary report)"}, status_code=403)
     return await call_next(request)
+
+
+def _remote_ok(request) -> bool:
+    if request.method != "POST":
+        return False
+    q = request.query_params
+    if re.fullmatch(r"/overview/[A-Za-z0-9_.-]+/refresh", request.url.path):
+        return "campaigns" not in q
+    m = re.fullmatch(r"/report/([A-Za-z0-9_.-]+)/refresh", request.url.path)
+    return bool(m and runner.running() and m.group(1) == runner.status().get("campaign")
+                and q.get("preliminary", "").lower() in ("true", "1"))
 
 REPORT_MIN_INTERVAL_S = 300  # at most one on-demand report per (campaign, metric) per 5 minutes
 
@@ -194,9 +208,16 @@ def index() -> str:
             report_link = f' &middot; <a href="/report/{c}">analysis report</a> ({age:.0f} min old)'
         if reports.state().get("state") == "running":
             report_link += " &middot; report being generated..."
-        else:  # a plain form, so the page can POST without Swagger
+        else:  # plain forms, so the page can POST without Swagger
             report_link += (f' <form method="post" action="/report/{c}/refresh?redirect=true" '
                             'style="display:inline"><button>refresh report</button></form>')
+            if runner.running():  # also allowed from other devices
+                report_link += (f' <form method="post" action="/report/{c}/refresh?preliminary=true&redirect=true"'
+                                ' style="display:inline"><button>refresh preliminary</button></form>')
+        fp = paths.RESULTS / camp / "report-prelim.html"
+        if fp.exists():
+            report_link += (f' &middot; <a href="/report/{c}?preliminary=true">preliminary report</a> '
+                            f'({(time.time() - fp.stat().st_mtime) / 60:.0f} min old)')
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">
 <title>pgmbench: {html.escape(str(s.get('state')))}</title>
@@ -330,7 +351,7 @@ def overview(name: str, metric: Literal["wall", "cycles", "core"] = "wall"):
 @app.post("/overview/{name}/refresh", summary="Generate a combined overview in a low-priority background process")
 def overview_refresh(name: str, campaigns: list[str] | None = Query(
                          None, description="campaigns in display order; default: the overview's existing list"),
-                     metric: Literal["wall", "cycles", "core"] = "wall"):
+                     metric: Literal["wall", "cycles", "core"] = "wall", redirect: bool = False):
     """Starts `pgmbench overview <campaigns> --name <name>` as a separate process (below-normal priority, off
     the benchmark core). It reads each campaign's database and computes its at-a-glance numbers (final where
     cases have 3 trials, else preliminary); it does not regenerate the campaigns' own reports. Without
@@ -344,7 +365,13 @@ def overview_refresh(name: str, campaigns: list[str] | None = Query(
     for c in camps:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", c):
             raise HTTPException(422, f"invalid campaign name {c!r}")
-    return reports.start_overview(name, camps, metric)
+    try:
+        job = reports.start_overview(name, camps, metric)
+    except HTTPException:
+        if redirect:  # the button on the overview page: back to it (busy / refreshed recently)
+            return RedirectResponse(_overview_url(name, metric), status_code=303)
+        raise
+    return RedirectResponse(_overview_url(name, metric), status_code=303) if redirect else job
 
 
 @app.get("/report/{campaign}/{fname}", summary="A report page by file name (summary or details)")
