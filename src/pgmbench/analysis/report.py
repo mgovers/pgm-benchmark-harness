@@ -17,6 +17,7 @@ from pgmbench.analysis import scaling, stats
 from pgmbench.analysis.load import Campaign, batch_order, load, topology_key
 
 PCT = lambda r: 100 * (r - 1)  # noqa: E731
+METRIC_SHORT = {"wall": "wall-clock", "cycles": "CPU cycles", "core": "C++ core time"}
 METRIC_TEXT = {"wall": "wall-clock time of the Python API call (no logger registered)",
                "cycles": "process CPU time in TSC reference cycles (excludes time descheduled)",
                "core": "C++ core time from PGM's benchmark logger (excludes the Python wrapper)"}
@@ -547,13 +548,43 @@ def significance_section(camp: Campaign, ct: pd.DataFrame, dims: pd.DataFrame, s
 
 
 # ------------------------------------------------------------------ report
+def report_stem(metric: str, preliminary: bool) -> str:
+    return "report" + ("" if metric == "wall" else f"-{metric}") + ("-prelim" if preliminary else "")
+
+
+def nav_bar(campaign: str, folder: Path, metric: str, preliminary: bool, details: bool) -> str:
+    """Links between all report variants of a campaign: final / preliminary x metric, each with its details
+    page. The current page is bold; variants not generated yet are greyed out with the command that makes them
+    (the server also generates them: POST /report/<campaign>/refresh?metric=...&preliminary=...)."""
+    cells = []
+    for prelim in (False, True):
+        row = []
+        for m in METRIC_TEXT:
+            stem = report_stem(m, prelim)
+            here = m == metric and prelim == preliminary
+            exists = here or (folder / f"{stem}.html").exists()
+            if exists:
+                summ = f"<b>summary</b>" if here and not details else f'<a href="{stem}.html">summary</a>'
+                det = f"<b>details</b>" if here and details else f'<a href="{stem}-details.html">details</a>'
+                row.append(f"<td>{METRIC_SHORT[m]}: {summ} · {det}</td>")
+            else:
+                cmd = f"uv run pgmbench report {campaign}" + ("" if m == "wall" else f" --metric {m}") + \
+                    (" --preliminary" if prelim else "")
+                row.append(f"<td style='color:#999' title='{html.escape(cmd)}'>{METRIC_SHORT[m]}: not generated</td>")
+        label = "preliminary (from 1 trial)" if prelim else "final (≥ 3 trials)"
+        cells.append(f"<tr><th style='text-align:left'>{label}</th>{''.join(row)}</tr>")
+    return (f"<table class='tbl nav'>{''.join(cells)}</table><p class=small>Hover over a greyed-out entry for the "
+            "command that generates it.</p>")
+
+
 CSS = """body{font:14px system-ui,sans-serif;margin:1.5em auto;max-width:1500px;padding:0 1em;color:#222}
 h1{margin-bottom:0}h2{border-bottom:2px solid #ddd;padding-bottom:4px;margin-top:2em}
 .tbl{border-collapse:collapse;font-size:12px}.tbl td,.tbl th{border-bottom:1px solid #e5e5e5;padding:2px 8px;
 text-align:right}.tbl th{background:#f4f6f7;position:sticky;top:0}.small{color:#666;font-size:12px}
 .kpi{display:inline-block;margin:0 1.5em 0.5em 0}.kpi b{font-size:20px;display:block}
 .warn{background:#fef5e7;border-left:4px solid #e67e22;padding:6px 10px}
-details{margin:0.5em 0}summary{cursor:pointer;font-weight:600}"""
+details{margin:0.5em 0}summary{cursor:pointer;font-weight:600}
+.nav td,.nav th{text-align:left;padding:2px 12px 2px 0}.nav{margin:0.4em 0}"""
 
 
 def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> Path:
@@ -580,6 +611,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
                  f"<b>{html.escape(str(camp.meta.get('plan', {}).get('plan', {}).get('name')))}</b> &middot; {btxt}"
                  f"<br>metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; margin ±{100 * s.margin:g}% &middot; "
                  f"FDR {100 * s.alpha:g}% (BH) &middot; noisy reps {'dropped' if s.drop_noisy else 'kept'}</p>")
+    parts.append(nav_bar(campaign, out.parent, s.metric, s.preliminary, details=False))
     plan_raw = camp.meta.get("plan", {}).get("plan", {})
     is_aa = bool(plan_raw.get("aa", False))
     has_control = "control" in builds
@@ -790,7 +822,8 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     _write_html(out, title, parts)
     _write_html(details, title + " (details)",
                 [f'<h1>pgmbench report details: {html.escape(campaign)}</h1><p class=small>generated {gen} &middot; '
-                 f'metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; <a href="{out.name}">back to the summary</a></p>']
+                 f'metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; <a href="{out.name}">back to the summary</a></p>',
+                 nav_bar(campaign, out.parent, s.metric, s.preliminary, details=True)]
                 + det)
     return out
 
