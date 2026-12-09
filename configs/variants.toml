@@ -24,3 +24,4 @@ branch-gcc = { ref = "HEAD", toolchain = "wsl-gcc" }
 main-clang = { ref = "main", toolchain = "wsl-clang" }
 branch-clang = { ref = "HEAD", toolchain = "wsl-clang" }
 main-sysgcc = { ref = "main", toolchain = "wsl-gcc", cc = "/usr/bin/gcc", cxx = "/usr/bin/g++", runtime_lib = "" }  # control: Ubuntu gcc 15, dynamic C++ runtime
+main-clang-b = { ref = "main", toolchain = "wsl-clang" }  # second, independent build of main-clang: WSL A/A control
