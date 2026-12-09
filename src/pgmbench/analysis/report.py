@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.io as pio
 from plotly.subplots import make_subplots
 
 from pgmbench import paths
@@ -21,10 +22,17 @@ METRIC_TEXT = {"wall": "wall-clock time of the Python API call (no logger regist
                "core": "C++ core time from PGM's benchmark logger (excludes the Python wrapper)"}
 
 
-def _fig_html(fig: go.Figure, first: list[bool]) -> str:
+def _fig_html(fig: go.Figure | dict, first: list[bool]) -> str:
+    """Large figures are built as plain dicts and written without plotly's per-object validation, which
+    otherwise dominates report generation time (thousands of traces / points)."""
     inc = first[0]
     first[0] = False
-    return fig.to_html(full_html=False, include_plotlyjs=inc, config={"displaylogo": False, "responsive": True})
+    return pio.to_html(fig, full_html=False, include_plotlyjs=inc, validate=not isinstance(fig, dict),
+                       config={"displaylogo": False, "responsive": True})
+
+
+def _list(x) -> list:
+    return [None if (isinstance(v, float) and not np.isfinite(v)) else v for v in np.asarray(x).tolist()]
 
 
 def _table(df: pd.DataFrame | None, floatfmt: str = "{:.4g}", max_rows: int = 400) -> str:
@@ -208,63 +216,69 @@ def fig_forest(ct: pd.DataFrame, sym: bool, margin: float, min_trials: int = sta
     return fig
 
 
-def fig_scaling(pts: pd.DataFrame, coef: pd.DataFrame, unit: str) -> go.Figure:
-    """Median per measured (n, s) point vs scenarios, both variants, with the indicative fitted model."""
-    fig = go.Figure()
+def fig_scaling(pts: pd.DataFrame, coef: pd.DataFrame, unit: str) -> dict:
+    """Median per measured (n, s) point vs scenarios, both variants, with the indicative fitted model. One
+    configuration visible at a time (dropdown). Built as a plain dict: ~1500 traces."""
+    data: list[dict] = []
     configs = list(coef["config"])
-    buttons, idx, vis_map = [], 0, {}
+    vis_map = {}
     for config in configs:
         g = pts[pts["config"] == config]
         row = coef[coef["config"] == config].iloc[0]
-        start = idx
+        start = len(data)
         for (n, v), gv in g.groupby(["n_nodes", "variant"]):
             color = {"main": "#2471a3", "branch": "#c0392b"}[v]
             gv = gv.sort_values("scenarios")
-            fig.add_scatter(x=gv["scenarios"], y=gv["value"], mode="markers", name=f"{v} n={n}", visible=False,
-                            marker={"color": color, "size": 7, "symbol": "circle" if v == "main" else "x"},
-                            legendgroup=f"{v}{n}")
+            data.append({"type": "scatter", "x": _list(gv["scenarios"]), "y": _list(gv["value"]), "mode": "markers",
+                         "name": f"{v} n={n}", "visible": False, "legendgroup": f"{v}{n}",
+                         "marker": {"color": color, "size": 7, "symbol": "circle" if v == "main" else "x"}})
             s = np.logspace(0, np.log10(max(gv["scenarios"].max(), 1)), 20)
-            fig.add_scatter(x=s, y=scaling.curve(row, v, n, s), mode="lines", visible=False, showlegend=False,
-                            line={"color": color, "dash": "solid" if v == "main" else "dash", "width": 1},
-                            legendgroup=f"{v}{n}", hoverinfo="skip")
-            idx += 2
-        vis_map[config] = (start, idx)
-    for config, (a, b) in vis_map.items():
-        buttons.append({"label": config, "method": "update",
-                        "args": [{"visible": [a <= i < b for i in range(idx)]}, {"title.text": f"Scaling: {config}"}]})
+            data.append({"type": "scatter", "x": _list(s), "y": _list(scaling.curve(row, v, n, s)), "mode": "lines",
+                         "visible": False, "showlegend": False, "legendgroup": f"{v}{n}", "hoverinfo": "skip",
+                         "line": {"color": color, "dash": "solid" if v == "main" else "dash", "width": 1}})
+        vis_map[config] = (start, len(data))
+    k = len(data)
+    buttons = [{"label": c, "method": "update",
+                "args": [{"visible": [a <= i < b for i in range(k)]}, {"title.text": f"Scaling: {c}"}]}
+               for c, (a, b) in vis_map.items()]
     if vis_map:
         a, b = next(iter(vis_map.values()))
         for i in range(a, b):
-            fig.data[i].visible = True
-    fig.update_layout(updatemenus=[{"buttons": buttons, "x": 1.0, "y": 1.12, "xanchor": "right", "yanchor": "bottom"}]
-                      if buttons else [], margin={"t": 110}, height=560,
-                      title=f"Scaling: {configs[0] if configs else '(not enough batch data yet)'}",
-                      xaxis={"type": "log", "title": "scenarios"}, yaxis={"type": "log", "title": unit})
-    return fig
+            data[i]["visible"] = True
+    layout = {"updatemenus": [{"buttons": buttons, "x": 1.0, "y": 1.12, "xanchor": "right", "yanchor": "bottom"}]
+              if buttons else [], "margin": {"t": 110}, "height": 560,
+              "title": {"text": f"Scaling: {configs[0] if configs else '(not enough batch data yet)'}"},
+              "xaxis": {"type": "log", "title": {"text": "scenarios"}},
+              "yaxis": {"type": "log", "title": {"text": unit}}}
+    return {"data": data, "layout": layout}
 
 
-def fig_noise(tr: pd.DataFrame, reps: pd.DataFrame, ct: pd.DataFrame, s: stats.Settings) -> go.Figure:
+def fig_noise(tr: pd.DataFrame, reps: pd.DataFrame, ct: pd.DataFrame, s: stats.Settings) -> dict:
+    """Per-trial change and per-rep scheduled fraction over time (WebGL scatter, plain dict: many points)."""
     sym = ct.set_index("case_id")["symmetric"] if len(ct) else pd.Series(dtype=bool)
     t = tr.copy()
     t["sym"] = t["case_id"].map(sym).map({True: "sym", False: "asym"})
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
-                        subplot_titles=["per-trial % change over time (the paired design should keep this flat)",
-                                        f"scheduled fraction per rep ≥ {s.noise_min_rep_s * 1e3:g} ms (red = dropped as"
-                                        " noisy)"])
+    iso = lambda x: [v.isoformat() for v in pd.to_datetime(x)]  # noqa: E731
+    data = []
     for name, color in (("asym", "#c0392b"), ("sym", "#2471a3")):
         g = t[t["sym"] == name]
-        fig.add_scatter(x=g["started"], y=100 * (np.exp(g["log_ratio"]) - 1), mode="markers", name=name,
-                        marker={"size": 3, "color": color, "opacity": 0.5}, text=g["case_id"], row=1, col=1)
+        data.append({"type": "scattergl", "x": iso(g["started"]), "y": _list(100 * (np.exp(g["log_ratio"]) - 1)),
+                     "mode": "markers", "name": name, "text": _list(g["case_id"]), "xaxis": "x", "yaxis": "y",
+                     "marker": {"size": 3, "color": color, "opacity": 0.5}})
     r = reps.dropna(subset=["sched_frac"]) if "sched_frac" in reps else reps.iloc[0:0]
     if len(r) > 20000:
         r = r.sample(20000, random_state=0)
-    fig.add_scatter(x=r["started"], y=r["sched_frac"], mode="markers", name="scheduled fraction",
-                    marker={"size": 3, "color": np.where(r["noisy"], "#e74c3c", "#7f8c8d"), "opacity": 0.6},
-                    row=2, col=1)
-    fig.update_yaxes(title="%", range=[-30, 30], row=1, col=1)
-    fig.update_yaxes(title="fraction", row=2, col=1)
-    fig.update_layout(height=580, title="Noise diagnostics")
-    return fig
+    data.append({"type": "scattergl", "x": iso(r["started"]), "y": _list(r["sched_frac"]), "mode": "markers",
+                 "name": "scheduled fraction", "xaxis": "x", "yaxis": "y2",
+                 "marker": {"size": 3, "opacity": 0.6, "color": _list(np.where(r["noisy"], "#e74c3c", "#7f8c8d"))}})
+    layout = {"height": 600, "title": {"text": "Noise diagnostics"},
+              "grid": {"rows": 2, "columns": 1, "pattern": "independent"},
+              "xaxis": {"anchor": "y", "matches": "x2", "showticklabels": False},
+              "yaxis": {"title": {"text": "% change per trial"}, "range": [-30, 30], "domain": [0.55, 1.0]},
+              "xaxis2": {"anchor": "y2"},
+              "yaxis2": {"title": {"text": f"scheduled fraction (reps ≥ {s.noise_min_rep_s * 1e3:g} ms; red = dropped)"},
+                         "domain": [0.0, 0.45]}}
+    return {"data": data, "layout": layout}
 
 
 def aa_summary(ct: pd.DataFrame, s: stats.Settings) -> pd.DataFrame:
@@ -425,6 +439,9 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     ct, tr, reps = stats.case_table(camp, s)
     first = [True]
     parts: list[str] = []
+    det: list[str] = []  # details page: per-case figures/tables, cost model, noise, errors
+    first_det = [True]
+    details = out.with_name(out.stem + "-details.html")
     builds = camp.meta.get("builds", {})
     btxt = " &middot; ".join(f"{v}: <code>{b.get('sha', '')[:10]}</code> {html.escape(b.get('subject', ''))}"
                              for v, b in builds.items())
@@ -450,6 +467,9 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             "reps (this metric)": len(reps), "dropped noisy": f"{100 * reps['noisy'].mean():.1f}%"
             if len(reps) and "noisy" in reps else "-", "sessions": len(camp.sessions)}
     parts.append("".join(f"<div class=kpi><b>{v}</b>{k}</div>" for k, v in kpis.items()))
+    parts.append(f'<p>Per-case forest plots and table, absolute cost model, mismatches, noise diagnostics, '
+                 f'errors and sessions: <a href="{details.name}">details page</a> (CSV exports in '
+                 f'<code>analysis{suffix}/</code>).</p>')
 
     dims = stats.dimension_table(ct, s) if len(ct) else pd.DataFrame()
     parts.append(significance_section(camp, ct, dims, s))
@@ -531,21 +551,21 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             parts.append(_table(trn))
             trn.to_csv(out_dir / "scaling_trend.csv", index=False)
             coef, pts = scaling.fit_all(reps, ct, s.column)
-            parts.append("<h3>Absolute cost model (indicative)</h3><p class=small>"
-                         + html.escape(scaling.__doc__.split("2. ")[1].split("Only comparable")[0].strip()) + "</p>")
+            det.append("<h2>Absolute cost model (indicative)</h2><p class=small>"
+                       + html.escape(scaling.__doc__.split("2. ")[1].split("Only comparable")[0].strip()) + "</p>")
             if not coef.empty:
                 unit = "CPU cycles" if s.metric == "cycles" else "seconds"
-                parts.append(_fig_html(fig_scaling(pts, coef, unit), first))
+                det.append(_fig_html(fig_scaling(pts, coef, unit), first_det))
                 rc = ["config", "points"] + [c for c in coef.columns if c.endswith("_ratio") or c.startswith("ratio@")] \
                     + ["rms_rel_err_main", "rms_rel_err_branch"]
-                parts.append(_table(coef[[c for c in rc if c in coef.columns]]))
+                det.append(_table(coef[[c for c in rc if c in coef.columns]]))
                 coef.to_csv(out_dir / "scaling_fit.csv", index=False)
             else:
-                parts.append("<p><i>not enough batch cases measured yet</i></p>")
+                det.append("<p><i>not enough batch cases measured yet</i></p>")
 
-            parts.append("<h2>Per-case results</h2>")
+            det.append("<h2>Per-case results</h2>")
             for sym in (False, True):
-                parts.append(_fig_html(fig_forest(ct, sym, s.margin, s.plot_min_trials), first))
+                det.append(_fig_html(fig_forest(ct, sym, s.margin, s.plot_min_trials), first_det))
 
         tested = usable.copy()
         if len(tested):
@@ -555,10 +575,10 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             tested["main"] = tested["main_s"].map(lambda x: f"{1e3 * x:.3g} ms")
             tested["branch"] = tested["branch_s"].map(lambda x: f"{1e3 * x:.3g} ms")
             tested["iter check"] = tested["iter_check"].fillna("")
-        parts.append(f"<details open><summary>Per-case significance ({len(tested)} tested cases: regressions "
-                     "first, then inconclusive, equivalent, improvements)</summary>"
-                     + sig_table(tested, ["label"], "trials", "trials", s, extra=["main", "branch", "iter check"])
-                     + "</details>")
+        det.append(f"<h2>Per-case significance</h2><p>{len(tested)} tested cases: regressions first, then "
+                   "inconclusive, equivalent, improvements.</p>"
+                   + sig_table(tested, ["label"], "trials", "trials", s, extra=["main", "branch", "iter check"],
+                               max_rows=5000))
         sig_cols = ["case_id", "label", "verdict", "ratio", "ci90_lo", "ci90_hi", "trials", "p_regression",
                     "p_improvement", "p_equivalence", "q_regression", "q_improvement", "q_equivalence", "sd_pct",
                     "main_s", "branch_s", "comparability", "iter_check"]
@@ -567,31 +587,51 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
             dims.to_csv(out_dir / "significance_dimensions.csv", index=False)
 
         mm = ct[ct["comparability"].isin(["iter_mismatch", "result_mismatch"])]
-        parts.append(f"<h2>Iteration / result mismatches ({len(mm)} cases, analysed separately)</h2>")
+        det.append(f"<h2>Iteration / result mismatches ({len(mm)} cases, analysed separately)</h2>")
+        parts.append(f"<p>Iteration / result mismatches: <b>{len(mm)}</b> cases (listed on the details page).</p>")
         if len(mm):
             v = camp.validation.pivot(index="case_id", columns="variant", values=["max_iter", "sample_iters"])
             v.columns = [f"{a}_{b}" for a, b in v.columns]
             mm = mm.join(v, on="case_id")
-            parts.append(_table(mm[[c for c in ["case_id", "comparability", "ratio", "ci90_lo", "ci90_hi", "trials",
+            det.append(_table(mm[[c for c in ["case_id", "comparability", "ratio", "ci90_lo", "ci90_hi", "trials",
                                                  "result_max_rel_diff", "max_iter_main", "max_iter_branch",
                                                  "sample_iters_main", "sample_iters_branch"] if c in mm.columns]]))
 
-        parts.append("<h2>Noise diagnostics</h2>")
-        parts.append(_fig_html(fig_noise(tr, reps, ct, s), first))
+        det.append("<h2>Noise diagnostics</h2>")
+        det.append(_fig_html(fig_noise(tr, reps, ct, s), first_det))
 
         ct.to_csv(out_dir / "cases.csv", index=False)
         dims.to_csv(out_dir / "dimensions.csv", index=False)
         tr.to_csv(out_dir / "trials.csv", index=False)
 
-    parts.append("<h2>Errors and skipped cases</h2>")
-    errs = camp.trials[camp.trials["status"] != "complete"][["case_id", "pass_idx", "note"]] if len(camp.trials) else None
-    parts.append(_table(errs))
-    parts.append(_table(camp.pruned))
-    parts.append("<h2>Sessions</h2>" + _table(camp.sessions.drop(columns=["host"], errors="ignore")))
+    errs = None
+    if len(camp.trials):
+        e = camp.trials[camp.trials["status"] != "complete"]
+        if len(e):  # condensed: one row per (case, error), not one per trial
+            errs = (e.assign(note=e["note"].fillna("").str.slice(0, 160))
+                    .groupby(["case_id", "note"]).agg(trials=("pass_idx", "size"), passes=("pass_idx", lambda x: ",".join(map(str, sorted(set(x))))))
+                    .reset_index().sort_values("trials", ascending=False))
+    n_err = 0 if errs is None else int(errs["trials"].sum())
+    parts.append(f"<p>Error trials: <b>{n_err}</b> in {0 if errs is None else len(errs)} cases &middot; skipped "
+                 f"(pruned) cases: <b>{len(camp.pruned)}</b> &middot; sessions: <b>{len(camp.sessions)}</b> (details "
+                 "page).</p>")
+    det.append("<h2>Errors and skipped cases</h2>")
+    det.append(_table(errs))
+    det.append(_table(camp.pruned))
+    det.append("<h2>Sessions</h2>" + _table(camp.sessions.drop(columns=["host"], errors="ignore")))
 
-    doc = (f"<!doctype html><html><head><meta charset=utf-8><title>pgmbench {html.escape(campaign)}</title>"
-           f"<style>{CSS}</style></head><body>{''.join(parts)}</body></html>")
-    tmp = out.with_suffix(".tmp")
-    tmp.write_text(doc, encoding="utf-8")
-    tmp.replace(out)  # atomic: the server never serves a half-written report
+    title = f"pgmbench {html.escape(campaign)}"
+    _write_html(out, title, parts)
+    _write_html(details, title + " (details)",
+                [f'<h1>pgmbench report details: {html.escape(campaign)}</h1><p class=small>generated {gen} &middot; '
+                 f'metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; <a href="{out.name}">back to the summary</a></p>']
+                + det)
     return out
+
+
+def _write_html(path: Path, title: str, parts: list[str]) -> None:
+    doc = (f"<!doctype html><html><head><meta charset=utf-8><title>{title}</title>"
+           f"<style>{CSS}</style></head><body>{''.join(parts)}</body></html>")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(doc, encoding="utf-8")
+    tmp.replace(path)  # atomic: the server never serves a half-written report

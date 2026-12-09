@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import re
 import os
 import subprocess
 import sys
@@ -213,6 +214,17 @@ def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", pr
     if not f.exists():
         raise HTTPException(404, f"no {metric} report for {campaign!r} yet: POST /report/{campaign}/refresh"
                                  f"?metric={metric}, or run: uv run pgmbench report {campaign} --metric {metric}")
+    # redirect to the file URL, so the report's relative link to its details page resolves
+    return RedirectResponse(f"/report/{campaign}/{f.name}", status_code=307)
+
+
+@app.get("/report/{campaign}/{fname}", summary="A report page by file name (summary or details)")
+def report_file(campaign: str, fname: str):
+    if not re.fullmatch(r"report(-[a-z]+)*\.html", fname):
+        raise HTTPException(404, "not a report page")
+    f = _campaign_dir(campaign) / fname
+    if not f.exists():
+        raise HTTPException(404, f"{fname} does not exist for {campaign!r} (yet)")
     generated = dt.datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")
     return FileResponse(f, media_type="text/html", headers={"X-Report-Generated": generated})
 
