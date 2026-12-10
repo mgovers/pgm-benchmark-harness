@@ -36,8 +36,10 @@ PYTHON_VERSION = "3.13"
 TOOLCHAINS = ("msvc", "clang-cl", "wsl-gcc", "wsl-clang")
 # default WSL compilers: Homebrew (Linuxbrew) gcc 16 and llvm clang; override per variant with cc/cxx
 _BREW = "/home/linuxbrew/.linuxbrew"
-WSL_COMPILERS = {"wsl-gcc": (f"{_BREW}/bin/gcc-16", f"{_BREW}/bin/g++-16"),
-                 "wsl-clang": (f"{_BREW}/opt/llvm/bin/clang", f"{_BREW}/opt/llvm/bin/clang++")}
+WSL_COMPILERS = {
+    "wsl-gcc": (f"{_BREW}/bin/gcc-16", f"{_BREW}/bin/g++-16"),
+    "wsl-clang": (f"{_BREW}/opt/llvm/bin/clang", f"{_BREW}/opt/llvm/bin/clang++"),
+}
 WSL_LDFLAGS = ""  # dynamic C++ runtime (a static libstdc++/libgcc crashed in PGM's logger callback)
 # Homebrew compilers need their own, newer libstdc++ at run time (the system one lacks the GLIBCXX version), and
 # numpy loads libstdc++.so.6 first, so an rpath is not enough: the worker runs with LD_LIBRARY_PATH set to this
@@ -77,8 +79,11 @@ def load_variants() -> dict[str, dict]:
     raw = _variants_toml().get("variants", {})
     out = {name: {"ref": ref, "toolchain": "msvc"} for name, ref in paths.DEFAULT_VARIANTS.items()}
     for name, v in raw.items():
-        out[name] = {"ref": v["ref"], "toolchain": v.get("toolchain", "msvc"),
-                     **{k: v[k] for k in ("cc", "cxx", "ldflags", "runtime_lib") if k in v}}
+        out[name] = {
+            "ref": v["ref"],
+            "toolchain": v.get("toolchain", "msvc"),
+            **{k: v[k] for k in ("cc", "cxx", "ldflags", "runtime_lib") if k in v},
+        }
     for name, v in out.items():
         _check_variant(name, v["toolchain"])
     return out
@@ -117,7 +122,7 @@ def variants_in_use() -> set[str]:
         a = json.loads(ACTIVE_FILE.read_text())
         if psutil.pid_exists(a["pid"]):
             return set(a["envs"])
-    except (OSError, ValueError, KeyError):
+    except OSError, ValueError, KeyError:
         pass
     return set()
 
@@ -125,11 +130,25 @@ def variants_in_use() -> set[str]:
 # ------------------------------------------------------------------ Windows toolchains
 def _vs_install() -> Path:
     vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
-    install = subprocess.run(
-        [str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-         "-property", "installationPath"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip().splitlines()[0]
+    install = (
+        subprocess.run(
+            [
+                str(vswhere),
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        .stdout.strip()
+        .splitlines()[0]
+    )
     return Path(install)
 
 
@@ -151,8 +170,9 @@ def _export(repo: Path, sha: str, dest: Path) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    archive = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha], check=True,
-                             capture_output=True).stdout
+    archive = subprocess.run(
+        ["git", "-C", str(repo), "archive", "--format=tar", sha], check=True, capture_output=True
+    ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(dest, filter="data")
 
@@ -174,8 +194,9 @@ def _numpy_pin() -> str | None:
     py = paths.env_python("main")
     if not py.exists():
         return None
-    return subprocess.run([str(py), "-I", "-c", "import numpy; print(numpy.__version__)"], check=True,
-                          capture_output=True, text=True).stdout.strip()
+    return subprocess.run(
+        [str(py), "-I", "-c", "import numpy; print(numpy.__version__)"], check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dict:
@@ -200,9 +221,9 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
         "@echo off\r\n"
         f'call "{vcvars}" >nul || exit /b 1\r\n'
         "echo VCToolsVersion=%VCToolsVersion%\r\n"
-        "cl 2>&1 | findstr /C:\"Version\"\r\n"
-        + compiler_lines +
-        f'uv build --wheel --python {PYTHON_VERSION} --out-dir "{dist}" "{src}" || exit /b 1\r\n'
+        'cl 2>&1 | findstr /C:"Version"\r\n'
+        + compiler_lines
+        + f'uv build --wheel --python {PYTHON_VERSION} --out-dir "{dist}" "{src}" || exit /b 1\r\n'
     )
     print(f"[{name}] building wheel with {toolchain} (log: {log_path}) ...")
     t0 = dt.datetime.now()
@@ -212,8 +233,10 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
         raise RuntimeError(f"[{name}] build failed, see {log_path}")
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
     msvc = next((line.strip() for line in log_text.splitlines() if "Compiler Version" in line), "unknown")
-    vctools = next((line.split("=", 1)[1].strip() for line in log_text.splitlines()
-                    if line.startswith("VCToolsVersion=")), "unknown")
+    vctools = next(
+        (line.split("=", 1)[1].strip() for line in log_text.splitlines() if line.startswith("VCToolsVersion=")),
+        "unknown",
+    )
     compiler = msvc
     if toolchain == "clang-cl":
         compiler = next((line.strip() for line in log_text.splitlines() if "clang version" in line), "clang-cl ?")
@@ -227,13 +250,25 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
     subprocess.run(["uv", "venv", "--python", PYTHON_VERSION, str(env)], check=True)
     py = paths.env_python(name)
     pin = _numpy_pin()
-    subprocess.run(["uv", "pip", "install", "--python", str(py), str(wheel)] + ([f"numpy=={pin}"] if pin else []),
-                   check=True)
-    pgm_version = subprocess.run([str(py), "-c", "import power_grid_model as p; print(p.__version__)"],
-                                 check=True, capture_output=True, text=True).stdout.strip()
-    return {"wheel": wheel.name, "wheel_sha256": _sha256(wheel), "msvc": msvc, "vctools_version": vctools,
-            "compiler": compiler, "pgm_version": pgm_version, "platform": "windows",
-            "build_seconds": round((dt.datetime.now() - t0).total_seconds())}
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(py), str(wheel)] + ([f"numpy=={pin}"] if pin else []), check=True
+    )
+    pgm_version = subprocess.run(
+        [str(py), "-c", "import power_grid_model as p; print(p.__version__)"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return {
+        "wheel": wheel.name,
+        "wheel_sha256": _sha256(wheel),
+        "msvc": msvc,
+        "vctools_version": vctools,
+        "compiler": compiler,
+        "pgm_version": pgm_version,
+        "platform": "windows",
+        "build_seconds": round((dt.datetime.now() - t0).total_seconds()),
+    }
 
 
 def _cmake_used_compiler(log_text: str, compiler_id: str, path: str | None = None) -> bool:
@@ -253,11 +288,12 @@ def wsl_distro() -> str:
 @functools.lru_cache(maxsize=64)
 def _wslpath(p: str) -> str | None:
     try:
-        r = subprocess.run(["wsl.exe", "-d", wsl_distro(), "--exec", "wslpath", "-u", p], capture_output=True,
-                           text=True, timeout=60)
+        r = subprocess.run(
+            ["wsl.exe", "-d", wsl_distro(), "--exec", "wslpath", "-u", p], capture_output=True, text=True, timeout=60
+        )
         out = r.stdout.strip()
         return out if r.returncode == 0 and out.startswith("/") else None
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return None
 
 
@@ -276,8 +312,12 @@ def wsl_run(script: str, log: Path | None = None, timeout: float | None = None) 
     f = paths.BUILDS / "_wsl" / f"script-{os.getpid()}-{abs(hash(script)) % 10**8}.sh"
     f.parent.mkdir(parents=True, exist_ok=True)
     # exec 2>&1: wsl.exe relays stdout and stderr separately and they would overwrite each other in one log file
-    f.write_bytes(("set -euo pipefail\nexec 2>&1\ncd \"$HOME\"\nexport PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n"
-                   + script).encode())
+    f.write_bytes(
+        (
+            'set -euo pipefail\nexec 2>&1\ncd "$HOME"\nexport PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"\n'
+            + script
+        ).encode()
+    )
     cmd = ["wsl.exe", "-d", wsl_distro(), "--exec", "bash", to_wsl_path(f)]
     try:
         if log:
@@ -288,8 +328,16 @@ def wsl_run(script: str, log: Path | None = None, timeout: float | None = None) 
         f.unlink(missing_ok=True)
 
 
-def _build_wsl(name: str, toolchain: str, src_info: dict, repo: Path, cc: str, cxx: str,
-               ldflags: str = WSL_LDFLAGS, runtime_lib: str = WSL_RUNTIME_LIB) -> dict:
+def _build_wsl(
+    name: str,
+    toolchain: str,
+    src_info: dict,
+    repo: Path,
+    cc: str,
+    cxx: str,
+    ldflags: str = WSL_LDFLAGS,
+    runtime_lib: str = WSL_RUNTIME_LIB,
+) -> dict:
     work = paths.BUILDS / name
     work.mkdir(parents=True, exist_ok=True)
     tar = work / "src.tar"
@@ -309,7 +357,7 @@ echo "@@compiler=$("{cxx}" --version | head -1)"
 uv build --wheel --python {PYTHON_VERSION} --out-dir "$B/dist" "$B/src"
 W=$(ls "$B"/dist/*.whl | head -1)
 uv venv --python {PYTHON_VERSION} "$E"
-uv pip install --python "$E/bin/python" "$W" {f'numpy=={pin}' if pin else ''}
+uv pip install --python "$E/bin/python" "$W" {f"numpy=={pin}" if pin else ""}
 "$E/bin/python" -c 'import numpy, power_grid_model'  # fails the build if the library cannot be loaded
 echo "@@wheel=$(basename "$W")"
 echo "@@wheel_sha256=$(sha256sum "$W" | cut -d' ' -f1)"
@@ -331,11 +379,23 @@ echo "@@kernel=$(uname -r)"
     kv = dict(re.findall(r"@@(\w+)=(.*)$", text, flags=re.MULTILINE))
     if not _cmake_used_compiler(text, COMPILER_ID[toolchain], cxx):
         raise RuntimeError(f"[{name}] CMake did not use {cxx}; see {log_path}")
-    return {"wheel": kv["wheel"], "wheel_sha256": kv["wheel_sha256"], "compiler": kv["compiler"],
-            "pgm_version": kv["pgm_version"], "platform": "wsl", "wsl_distro": wsl_distro(),
-            "wsl_kernel": kv["kernel"], "env_root": kv["env_root"], "python_path": kv["python_path"],
-            "wsl_home": kv["home"], "cc": cc, "cxx": cxx, "ldflags": ldflags, "ld_library_path": runtime_lib,
-            "build_seconds": round((dt.datetime.now() - t0).total_seconds())}
+    return {
+        "wheel": kv["wheel"],
+        "wheel_sha256": kv["wheel_sha256"],
+        "compiler": kv["compiler"],
+        "pgm_version": kv["pgm_version"],
+        "platform": "wsl",
+        "wsl_distro": wsl_distro(),
+        "wsl_kernel": kv["kernel"],
+        "env_root": kv["env_root"],
+        "python_path": kv["python_path"],
+        "wsl_home": kv["home"],
+        "cc": cc,
+        "cxx": cxx,
+        "ldflags": ldflags,
+        "ld_library_path": runtime_lib,
+        "build_seconds": round((dt.datetime.now() - t0).total_seconds()),
+    }
 
 
 def _wsl_env_ok(info: dict) -> bool:
@@ -346,9 +406,17 @@ def _wsl_env_ok(info: dict) -> bool:
 
 
 # ------------------------------------------------------------------ entry points
-def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchain: str = "msvc",
-                  cc: str | None = None, cxx: str | None = None, ldflags: str | None = None,
-                  runtime_lib: str | None = None) -> dict:
+def build_variant(
+    name: str,
+    ref: str,
+    repo: Path,
+    force: bool = False,
+    toolchain: str = "msvc",
+    cc: str | None = None,
+    cxx: str | None = None,
+    ldflags: str | None = None,
+    runtime_lib: str | None = None,
+) -> dict:
     _check_variant(name, toolchain)
     if toolchain.startswith("wsl-"):
         cc, cxx = cc or WSL_COMPILERS[toolchain][0], cxx or WSL_COMPILERS[toolchain][1]
@@ -356,23 +424,45 @@ def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchai
     info_path = paths.build_info_path(name)
     if info_path.exists() and not force:
         existing = json.loads(info_path.read_text())
-        if existing.get("sha") == src_info["sha"] and existing.get("toolchain", "msvc") == toolchain \
-                and existing.get("cxx") == cxx and existing.get("ldflags", WSL_LDFLAGS) == (WSL_LDFLAGS if ldflags is None else ldflags) \
-                and _wsl_env_ok(existing):
+        if (
+            existing.get("sha") == src_info["sha"]
+            and existing.get("toolchain", "msvc") == toolchain
+            and existing.get("cxx") == cxx
+            and existing.get("ldflags", WSL_LDFLAGS) == (WSL_LDFLAGS if ldflags is None else ldflags)
+            and _wsl_env_ok(existing)
+        ):
             print(f"[{name}] up to date ({src_info['sha'][:10]}, {toolchain}), skipping (use --force to rebuild)")
             return existing
     busy = variants_in_use()
     if name in busy or aa_env_name(name) in busy:
-        raise RuntimeError(f"[{name}] is used by the campaign that is running now; rebuilding would replace its "
-                           "env under the running workers. Stop the campaign first.")
+        raise RuntimeError(
+            f"[{name}] is used by the campaign that is running now; rebuilding would replace its "
+            "env under the running workers. Stop the campaign first."
+        )
     t0 = dt.datetime.now()
     if toolchain.startswith("wsl-"):
-        built = _build_wsl(name, toolchain, src_info, repo, cc, cxx, WSL_LDFLAGS if ldflags is None else ldflags,
-                           WSL_RUNTIME_LIB if runtime_lib is None else runtime_lib)
+        built = _build_wsl(
+            name,
+            toolchain,
+            src_info,
+            repo,
+            cc,
+            cxx,
+            WSL_LDFLAGS if ldflags is None else ldflags,
+            WSL_RUNTIME_LIB if runtime_lib is None else runtime_lib,
+        )
     else:
         built = _build_windows(name, toolchain, src_info, repo)
-    info = {"variant": name, **src_info, "repo": str(repo), "toolchain": toolchain, "python": PYTHON_VERSION,
-            "numpy_pin": _numpy_pin(), "built_at": t0.isoformat(timespec="seconds"), **built}
+    info = {
+        "variant": name,
+        **src_info,
+        "repo": str(repo),
+        "toolchain": toolchain,
+        "python": PYTHON_VERSION,
+        "numpy_pin": _numpy_pin(),
+        "built_at": t0.isoformat(timespec="seconds"),
+        **built,
+    }
     info_path.parent.mkdir(parents=True, exist_ok=True)
     info_path.write_text(json.dumps(info, indent=2))
     print(f"[{name}] done: {info['wheel']} with {toolchain} ({info['build_seconds']} s)")
@@ -381,9 +471,20 @@ def build_variant(name: str, ref: str, repo: Path, force: bool = False, toolchai
 
 def build_all(repo: Path, variants: dict[str, dict], force: bool = False) -> dict[str, dict]:
     # sequential on purpose: each build already saturates all cores
-    return {name: build_variant(name, v["ref"], repo, force, v["toolchain"], v.get("cc"), v.get("cxx"), v.get("ldflags"),
-                          v.get("runtime_lib"))
-            for name, v in variants.items()}
+    return {
+        name: build_variant(
+            name,
+            v["ref"],
+            repo,
+            force,
+            v["toolchain"],
+            v.get("cc"),
+            v.get("cxx"),
+            v.get("ldflags"),
+            v.get("runtime_lib"),
+        )
+        for name, v in variants.items()
+    }
 
 
 def load_build_infos(variants: list[str]) -> dict[str, dict]:
@@ -407,8 +508,11 @@ def aa_env_name(baseline: str) -> str:
 def _pgm_binaries(env: Path) -> dict[str, str]:
     """sha256 of every file of the installed power_grid_model package (relative path -> hash)."""
     pkg = next((env / "Lib" / "site-packages").glob("power_grid_model"))
-    return {str(p.relative_to(pkg)): _sha256(p) for p in sorted(pkg.rglob("*")) if p.is_file()
-            and "__pycache__" not in p.parts}
+    return {
+        str(p.relative_to(pkg)): _sha256(p)
+        for p in sorted(pkg.rglob("*"))
+        if p.is_file() and "__pycache__" not in p.parts
+    }
 
 
 def ensure_aa_env(baseline: str = "main") -> dict:
@@ -418,8 +522,9 @@ def ensure_aa_env(baseline: str = "main") -> dict:
     envs/<baseline> is verified. Recreated whenever the baseline wheel changes. Windows variants only."""
     base = load_build_infos([baseline])[baseline]
     if base["platform"] != "windows":
-        raise ValueError(f"A/A control is only implemented for Windows variants, not {baseline!r} "
-                         f"({base['toolchain']})")
+        raise ValueError(
+            f"A/A control is only implemented for Windows variants, not {baseline!r} ({base['toolchain']})"
+        )
     aa = aa_env_name(baseline)
     info_path = paths.build_info_path(aa)
     if info_path.exists():
@@ -429,19 +534,40 @@ def ensure_aa_env(baseline: str = "main") -> dict:
     wheel = paths.BUILDS / baseline / "dist" / base["wheel"]
     if _sha256(wheel) != base["wheel_sha256"]:
         raise RuntimeError(f"{wheel} does not match envs/{baseline}'s wheel hash; rebuild {baseline} first")
-    numpy_version = subprocess.run([str(paths.env_python(baseline)), "-I", "-c",
-                                    "import numpy; print(numpy.__version__)"],
-                                   check=True, capture_output=True, text=True).stdout.strip()
+    numpy_version = subprocess.run(
+        [str(paths.env_python(baseline)), "-I", "-c", "import numpy; print(numpy.__version__)"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     env = paths.ENVS / aa
     if env.exists():
         shutil.rmtree(env)
     print(f"[{aa}] creating A/A copy of envs/{baseline} (separate file copies of the same wheel)")
     subprocess.run(["uv", "venv", "--python", PYTHON_VERSION, str(env)], check=True, capture_output=True)
-    subprocess.run(["uv", "pip", "install", "--link-mode", "copy", "--python", str(paths.env_python(aa)),
-                    str(wheel), f"numpy=={numpy_version}"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--link-mode",
+            "copy",
+            "--python",
+            str(paths.env_python(aa)),
+            str(wheel),
+            f"numpy=={numpy_version}",
+        ],
+        check=True,
+        capture_output=True,
+    )
     if _pgm_binaries(env) != _pgm_binaries(paths.ENVS / baseline):
         raise RuntimeError(f"envs/{aa} is not byte-identical to envs/{baseline}")
-    info = {**base, "variant": aa, "copy_of": baseline, "link_mode": "copy",
-            "built_at": dt.datetime.now().isoformat(timespec="seconds")}
+    info = {
+        **base,
+        "variant": aa,
+        "copy_of": baseline,
+        "link_mode": "copy",
+        "built_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
     info_path.write_text(json.dumps(info, indent=2))
     return info

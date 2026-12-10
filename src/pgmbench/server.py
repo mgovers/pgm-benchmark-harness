@@ -52,9 +52,14 @@ async def _read_only_for_remote(request, call_next):
     overview (its stored campaign list) and the preliminary report of the running campaign."""
     client = request.client.host if request.client else ""
     if request.method not in ("GET", "HEAD", "OPTIONS") and client not in _LOCAL and not _remote_ok(request):
-        return JSONResponse({"detail": "read-only from other devices: start / stop / refresh only from the "
-                                       "benchmark machine itself (except the overview refresh and the running "
-                                       "campaign's preliminary report)"}, status_code=403)
+        return JSONResponse(
+            {
+                "detail": "read-only from other devices: start / stop / refresh only from the "
+                "benchmark machine itself (except the overview refresh and the running "
+                "campaign's preliminary report)"
+            },
+            status_code=403,
+        )
     return await call_next(request)
 
 
@@ -65,8 +70,13 @@ def _remote_ok(request) -> bool:
     if re.fullmatch(r"/overview/[A-Za-z0-9_.-]+/refresh", request.url.path):
         return "campaigns" not in q
     m = re.fullmatch(r"/report/([A-Za-z0-9_.-]+)/refresh", request.url.path)
-    return bool(m and runner.running() and m.group(1) == runner.status().get("campaign")
-                and q.get("preliminary", "").lower() in ("true", "1"))
+    return bool(
+        m
+        and runner.running()
+        and m.group(1) == runner.status().get("campaign")
+        and q.get("preliminary", "").lower() in ("true", "1")
+    )
+
 
 REPORT_MIN_INTERVAL_S = 300  # at most one on-demand report per (campaign, metric) per 5 minutes
 
@@ -90,24 +100,36 @@ class ReportJobs:
             if not self.job:
                 return {"state": "idle"}
             rc = self.proc.poll() if self.proc else None
-            return {**self.job, "state": "running" if rc is None else ("done" if rc == 0 else "failed"),
-                    "exit_code": rc}
+            return {
+                **self.job,
+                "state": "running" if rc is None else ("done" if rc == 0 else "failed"),
+                "exit_code": rc,
+            }
 
     def start(self, campaign: str, metric: str, preliminary: bool = False) -> dict:
-        return self._start_job(("report", campaign, metric, preliminary), f"report for {campaign!r} ({metric})",
-                               ["report", campaign, "--metric", metric] + (["--preliminary"] if preliminary else []),
-                               paths.RESULTS / campaign / f"report-job-{metric}.log",
-                               {"campaign": campaign, "metric": metric, "preliminary": preliminary,
-                                "url": _report_url(campaign, metric, preliminary)})
+        return self._start_job(
+            ("report", campaign, metric, preliminary),
+            f"report for {campaign!r} ({metric})",
+            ["report", campaign, "--metric", metric] + (["--preliminary"] if preliminary else []),
+            paths.RESULTS / campaign / f"report-job-{metric}.log",
+            {
+                "campaign": campaign,
+                "metric": metric,
+                "preliminary": preliminary,
+                "url": _report_url(campaign, metric, preliminary),
+            },
+        )
 
     def start_overview(self, name: str, campaigns: list[str], metric: str) -> dict:
         d = paths.RESULTS / "_overview"
         d.mkdir(parents=True, exist_ok=True)
-        return self._start_job(("overview", name, metric), f"overview {name!r} ({metric})",
-                               ["overview", *campaigns, "--name", name, "--metric", metric],
-                               d / f"{name}-job-{metric}.log",
-                               {"overview": name, "campaigns": campaigns, "metric": metric,
-                                "url": _overview_url(name, metric)})
+        return self._start_job(
+            ("overview", name, metric),
+            f"overview {name!r} ({metric})",
+            ["overview", *campaigns, "--name", name, "--metric", metric],
+            d / f"{name}-job-{metric}.log",
+            {"overview": name, "campaigns": campaigns, "metric": metric, "url": _overview_url(name, metric)},
+        )
 
     def _start_job(self, key: tuple, what: str, args: list[str], log: Path, info: dict) -> dict:
         with self.lock:
@@ -115,26 +137,36 @@ class ReportJobs:
                 raise HTTPException(409, f"a report job is already running: {self.job}")
             wait = self.last_start.get(key, 0) + REPORT_MIN_INTERVAL_S - time.time()
             if wait > 0:
-                raise HTTPException(429, f"{what} was requested less than "
-                                         f"{REPORT_MIN_INTERVAL_S // 60} min ago; retry in {wait:.0f} s",
-                                    headers={"Retry-After": str(int(wait) + 1)})
+                raise HTTPException(
+                    429,
+                    f"{what} was requested less than {REPORT_MIN_INTERVAL_S // 60} min ago; retry in {wait:.0f} s",
+                    headers={"Retry-After": str(int(wait) + 1)},
+                )
             flags = 0
             if sys.platform == "win32":
                 flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
             with log.open("w", encoding="utf-8") as fh:
                 self.proc = subprocess.Popen(
                     [sys.executable, "-c", "from pgmbench.cli import main; main()", *args],
-                    stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                    cwd=str(paths.ROOT), creationflags=flags)
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    cwd=str(paths.ROOT),
+                    creationflags=flags,
+                )
             try:  # off the benchmark core right away (the CLI also does this itself once imported)
                 _, others = sysinfo.pick_benchmark_cpu()
                 if others:
                     psutil.Process(self.proc.pid).cpu_affinity(others)
-            except (psutil.Error, OSError):
+            except psutil.Error, OSError:
                 pass
             self.last_start[key] = time.time()
-            self.job = {**info, "pid": self.proc.pid, "started_at": dt.datetime.now().isoformat(timespec="seconds"),
-                        "log": str(log)}
+            self.job = {
+                **info,
+                "pid": self.proc.pid,
+                "started_at": dt.datetime.now().isoformat(timespec="seconds"),
+                "log": str(log),
+            }
             return {**self.job, "state": "running"}
 
 
@@ -170,30 +202,47 @@ def _report_url(campaign: str, metric: str, preliminary: bool = False) -> str:
 class StartRequest(BaseModel):
     campaign: str = Field(description="campaign name (results/<campaign>/); an existing campaign is resumed")
     plan: str | None = Field(None, description="plan in configs/ (required for a new campaign, optional on resume)")
-    stop_at: str | None = Field(None, description="'07:30' (next occurrence), '+8h', '+90m', ISO datetime or 'never'; "
-                                "default: the plan's stop_at, if any")
+    stop_at: str | None = Field(
+        None,
+        description="'07:30' (next occurrence), '+8h', '+90m', ISO datetime or 'never'; "
+        "default: the plan's stop_at, if any",
+    )
     passes: int | None = Field(None, description="override the plan's number of passes (0 = until stopped)")
-    until_pass: int | None = Field(None, description="end this run after pass N (the campaign's plan is unchanged; "
-                                   "resume later without it to continue): advance several campaigns pass by pass")
+    until_pass: int | None = Field(
+        None,
+        description="end this run after pass N (the campaign's plan is unchanged; "
+        "resume later without it to continue): advance several campaigns pass by pass",
+    )
     allow_rebuilt: bool = Field(False, description="resume even though the wheels changed (not apples-to-apples!)")
-    aa: bool | None = Field(None, description="A/A control campaign: run the baseline build in both slots "
-                            "(new campaigns only; default: the plan's aa)")
-    baseline: str | None = Field(None, description="baseline variant (configs/variants.toml; new campaigns only; "
-                                 "default: the plan's baseline, else 'main')")
-    candidate: str | None = Field(None, description="candidate variant (new campaigns only; default: the plan's "
-                                  "candidate, else 'branch')")
+    aa: bool | None = Field(
+        None,
+        description="A/A control campaign: run the baseline build in both slots "
+        "(new campaigns only; default: the plan's aa)",
+    )
+    baseline: str | None = Field(
+        None,
+        description="baseline variant (configs/variants.toml; new campaigns only; "
+        "default: the plan's baseline, else 'main')",
+    )
+    candidate: str | None = Field(
+        None, description="candidate variant (new campaigns only; default: the plan's candidate, else 'branch')"
+    )
 
 
 class StopRequest(BaseModel):
     mode: Literal["graceful", "immediate"] = Field(
-        "graceful", description="graceful: finish the current trial; immediate: cancel and discard it")
+        "graceful", description="graceful: finish the current trial; immediate: cancel and discard it"
+    )
 
 
 @app.get("/", response_class=HTMLResponse, summary="Minimal progress page")
 def index() -> str:
     s = runner.status()
-    rows = "".join(f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>"
-                   for k, v in s.items() if k not in ("traceback",))
+    rows = "".join(
+        f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>"
+        for k, v in s.items()
+        if k not in ("traceback",)
+    )
     pct = ""
     if s.get("pass_total"):
         pct = f"{100 * s.get('pass_done', 0) / s['pass_total']:.1f}% of pass {s.get('pass_idx', 0) + 1}"
@@ -209,24 +258,30 @@ def index() -> str:
         if reports.state().get("state") == "running":
             report_link += " &middot; report being generated..."
         else:  # plain forms, so the page can POST without Swagger
-            report_link += (f' <form method="post" action="/report/{c}/refresh?redirect=true" '
-                            'style="display:inline"><button>refresh report</button></form>')
+            report_link += (
+                f' <form method="post" action="/report/{c}/refresh?redirect=true" '
+                'style="display:inline"><button>refresh report</button></form>'
+            )
             if runner.running():  # also allowed from other devices
-                report_link += (f' <form method="post" action="/report/{c}/refresh?preliminary=true&redirect=true"'
-                                ' style="display:inline"><button>refresh preliminary</button></form>')
+                report_link += (
+                    f' <form method="post" action="/report/{c}/refresh?preliminary=true&redirect=true"'
+                    ' style="display:inline"><button>refresh preliminary</button></form>'
+                )
         fp = paths.RESULTS / camp / "report-prelim.html"
         if fp.exists():
-            report_link += (f' &middot; <a href="/report/{c}?preliminary=true">preliminary report</a> '
-                            f'({(time.time() - fp.stat().st_mtime) / 60:.0f} min old)')
+            report_link += (
+                f' &middot; <a href="/report/{c}?preliminary=true">preliminary report</a> '
+                f"({(time.time() - fp.stat().st_mtime) / 60:.0f} min old)"
+            )
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">
-<title>pgmbench: {html.escape(str(s.get('state')))}</title>
+<title>pgmbench: {html.escape(str(s.get("state")))}</title>
 <style>{THEME_CSS}
 body{{font:14px system-ui;margin:2em;max-width:60em}}td{{padding:2px 10px;border-bottom:1px solid var(--line);
 vertical-align:top}}td:first-child{{color:var(--muted)}}</style>{THEME_HEAD}</head><body>
-<h2>pgmbench: {html.escape(str(s.get('state')))} {html.escape(pct)}</h2>
+<h2>pgmbench: {html.escape(str(s.get("state")))} {html.escape(pct)}</h2>
 <p><a href="/docs">API (start / stop / resume)</a> &middot; <a href="/status">status JSON</a> &middot;
-<a href="/campaigns">campaigns</a>{report_link}{' &middot; <a href="/overview">overview</a>' if any((paths.RESULTS / "_overview").glob("*.html")) else ''} &middot; refreshes every 30 s</p>
+<a href="/campaigns">campaigns</a>{report_link}{' &middot; <a href="/overview">overview</a>' if any((paths.RESULTS / "_overview").glob("*.html")) else ""} &middot; refreshes every 30 s</p>
 <table>{rows}</table>{tb}{THEME_BODY}</body></html>"""
 
 
@@ -236,28 +291,52 @@ def status() -> dict:
 
 
 @app.post("/start", summary="Start a new campaign or resume an existing one")
-def start(req: StartRequest = Body(openapi_examples={
-    "smoke (quick, small grids)": {"value": {"campaign": "smoke-1", "plan": "smoke", "stop_at": None}},
-    "overnight": {"value": {"campaign": "overnight-1", "plan": "overnight", "stop_at": "07:30", "passes": 0}},
-    "resume overnight next evening": {"value": {"campaign": "overnight-1", "stop_at": "07:30"}},
-    "A/A control (main vs main)": {"value": {"campaign": "smoke-aa-1", "plan": "smoke", "aa": True}},
-    "Other toolchain (WSL gcc: main vs branch)": {"value": {"campaign": "gcc-smoke-1", "plan": "smoke",
-                                                            "baseline": "main-gcc", "candidate": "branch-gcc"}},
-    "Same commit, two compilers (MSVC vs clang-cl)": {"value": {"campaign": "msvc-vs-clangcl-1", "plan": "smoke",
-                                                                "baseline": "main", "candidate": "main-clangcl"}},
-})) -> dict:
+def start(
+    req: StartRequest = Body(
+        openapi_examples={
+            "smoke (quick, small grids)": {"value": {"campaign": "smoke-1", "plan": "smoke", "stop_at": None}},
+            "overnight": {"value": {"campaign": "overnight-1", "plan": "overnight", "stop_at": "07:30", "passes": 0}},
+            "resume overnight next evening": {"value": {"campaign": "overnight-1", "stop_at": "07:30"}},
+            "A/A control (main vs main)": {"value": {"campaign": "smoke-aa-1", "plan": "smoke", "aa": True}},
+            "Other toolchain (WSL gcc: main vs branch)": {
+                "value": {"campaign": "gcc-smoke-1", "plan": "smoke", "baseline": "main-gcc", "candidate": "branch-gcc"}
+            },
+            "Same commit, two compilers (MSVC vs clang-cl)": {
+                "value": {
+                    "campaign": "msvc-vs-clangcl-1",
+                    "plan": "smoke",
+                    "baseline": "main",
+                    "candidate": "main-clangcl",
+                }
+            },
+        }
+    ),
+) -> dict:
     try:
-        return runner.start(req.campaign, req.plan, req.stop_at, req.passes, req.allow_rebuilt, req.aa,
-                            req.baseline, req.candidate, req.until_pass)
+        return runner.start(
+            req.campaign,
+            req.plan,
+            req.stop_at,
+            req.passes,
+            req.allow_rebuilt,
+            req.aa,
+            req.baseline,
+            req.candidate,
+            req.until_pass,
+        )
     except (RuntimeError, ValueError, FileNotFoundError) as e:
         raise HTTPException(409, str(e)) from e
 
 
 @app.post("/stop", summary="Stop the running campaign (it can be resumed later with /start)")
-def stop(req: StopRequest = Body(openapi_examples={
-    "graceful (finish current trial)": {"value": {"mode": "graceful"}},
-    "immediate (cancel current trial)": {"value": {"mode": "immediate"}},
-})) -> dict:
+def stop(
+    req: StopRequest = Body(
+        openapi_examples={
+            "graceful (finish current trial)": {"value": {"mode": "graceful"}},
+            "immediate (cancel current trial)": {"value": {"mode": "immediate"}},
+        }
+    ),
+) -> dict:
     if not runner.running():
         raise HTTPException(409, "nothing is running")
     return runner.stop(req.mode)
@@ -275,16 +354,23 @@ def plan_info(plan: str) -> dict:
     except FileNotFoundError as e:
         raise HTTPException(404, str(e)) from e
     cases = expand(p)
-    return {"plan": p.raw.get("plan"), "dims": p.dims, "n_cases": len(cases),
-            "available": sorted(x.stem for x in paths.CONFIGS.glob("*.toml"))}
+    return {
+        "plan": p.raw.get("plan"),
+        "dims": p.dims,
+        "n_cases": len(cases),
+        "available": sorted(x.stem for x in paths.CONFIGS.glob("*.toml")),
+    }
 
 
 @app.get("/report/{campaign}", summary="Latest generated analysis report (refresh: POST /report/{campaign}/refresh)")
 def report(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", preliminary: bool = False):
     f = _report_file(campaign, metric, preliminary)
     if not f.exists():
-        raise HTTPException(404, f"no {metric} report for {campaign!r} yet: POST /report/{campaign}/refresh"
-                                 f"?metric={metric}, or run: uv run pgmbench report {campaign} --metric {metric}")
+        raise HTTPException(
+            404,
+            f"no {metric} report for {campaign!r} yet: POST /report/{campaign}/refresh"
+            f"?metric={metric}, or run: uv run pgmbench report {campaign} --metric {metric}",
+        )
     # redirect to the file URL, so the report's relative link to its details page resolves
     return RedirectResponse(f"/report/{campaign}/{f.name}", status_code=307)
 
@@ -308,8 +394,7 @@ def _refresh_if_stale(f: Path) -> None:
     camps = _overview_defs().get(m.group(1)) if m else None
     if not camps:
         return
-    newest = max((g.stat().st_mtime for c in camps for g in (paths.RESULTS / c).glob("results.sqlite*")),
-                 default=0.0)
+    newest = max((g.stat().st_mtime for c in camps for g in (paths.RESULTS / c).glob("results.sqlite*")), default=0.0)
     if newest > f.stat().st_mtime + 60:
         try:
             reports.start_overview(m.group(1), camps, m.group(2) or "wall")
@@ -323,7 +408,7 @@ def _overview_defs() -> dict[str, list[str]]:
     for f in sorted(d.glob("*.json")) if d.exists() else []:
         try:
             out[f.stem] = json.loads(f.read_text(encoding="utf-8")).get("campaigns", [])
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
     return out
 
@@ -332,9 +417,18 @@ def _overview_defs() -> dict[str, list[str]]:
 def overviews(html_page: bool = Query(True, alias="html", description="HTML page (false: JSON)")):
     defs = _overview_defs()
     if not html_page:
-        return {n: {"campaigns": c, "url": _overview_url(n), "generated": (
-            dt.datetime.fromtimestamp(_overview_file(n).stat().st_mtime).isoformat(timespec="seconds")
-            if _overview_file(n).exists() else None)} for n, c in defs.items()}
+        return {
+            n: {
+                "campaigns": c,
+                "url": _overview_url(n),
+                "generated": (
+                    dt.datetime.fromtimestamp(_overview_file(n).stat().st_mtime).isoformat(timespec="seconds")
+                    if _overview_file(n).exists()
+                    else None
+                ),
+            }
+            for n, c in defs.items()
+        }
     if len(defs) == 1:
         return RedirectResponse(_overview_url(next(iter(defs))), status_code=307)
     items = "".join(f'<li><a href="{_overview_url(n)}">{n}</a>: {", ".join(c)}</li>' for n, c in defs.items())
@@ -350,9 +444,14 @@ def overview(name: str, metric: Literal["wall", "cycles", "core"] = "wall"):
 
 
 @app.post("/overview/{name}/refresh", summary="Generate a combined overview in a low-priority background process")
-def overview_refresh(name: str, campaigns: list[str] | None = Query(
-                         None, description="campaigns in display order; default: the overview's existing list"),
-                     metric: Literal["wall", "cycles", "core"] = "wall", redirect: bool = False):
+def overview_refresh(
+    name: str,
+    campaigns: list[str] | None = Query(
+        None, description="campaigns in display order; default: the overview's existing list"
+    ),
+    metric: Literal["wall", "cycles", "core"] = "wall",
+    redirect: bool = False,
+):
     """Starts `pgmbench overview <campaigns> --name <name>` as a separate process (below-normal priority, off
     the benchmark core). It reads each campaign's database and computes its at-a-glance numbers (final where
     cases have 3 trials, else preliminary); it does not regenerate the campaigns' own reports. Without
@@ -361,8 +460,9 @@ def overview_refresh(name: str, campaigns: list[str] | None = Query(
     _overview_file(name, metric)  # validates the name
     camps = campaigns or _overview_defs().get(name)
     if not camps:
-        raise HTTPException(404, f"no overview {name!r} yet: pass the campaigns, e.g. ?campaigns=ctl-msvc-1"
-                                 "&campaigns=ctl-gcc-1")
+        raise HTTPException(
+            404, f"no overview {name!r} yet: pass the campaigns, e.g. ?campaigns=ctl-msvc-1&campaigns=ctl-gcc-1"
+        )
     for c in camps:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", c):
             raise HTTPException(422, f"invalid campaign name {c!r}")
@@ -387,8 +487,9 @@ def report_file(campaign: str, fname: str):
 
 
 @app.post("/report/{campaign}/refresh", summary="Generate a fresh report in a low-priority background process")
-def report_refresh(campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", preliminary: bool = False,
-                   redirect: bool = False):
+def report_refresh(
+    campaign: str, metric: Literal["wall", "cycles", "core"] = "wall", preliminary: bool = False, redirect: bool = False
+):
     """Starts `pgmbench report <campaign> --metric <metric>` as a separate process: below-normal priority, off
     the benchmark core, read-only on the database. Takes seconds to a minute depending on the amount of data.
     The measurements see at most a little extra noise (shared cache / memory bandwidth), equally for both
@@ -409,10 +510,13 @@ def report_job() -> dict:
     s = reports.state()
     if s.get("state") in ("done", "failed"):
         try:
-            f = (_overview_file(s["overview"], s["metric"]) if "overview" in s else
-                 _report_file(s["campaign"], s["metric"], s.get("preliminary", False)))
+            f = (
+                _overview_file(s["overview"], s["metric"])
+                if "overview" in s
+                else _report_file(s["campaign"], s["metric"], s.get("preliminary", False))
+            )
             s["generated"] = dt.datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")
-        except (OSError, HTTPException):
+        except OSError, HTTPException:
             pass
     return s
 
@@ -440,9 +544,18 @@ def _exit_watch():
             os._exit(0)
 
 
-def serve(host: str, port: int, start: str | None = None, plan: str | None = None, stop_at: str | None = None,
-          aa: bool | None = None, baseline: str | None = None, candidate: str | None = None,
-          exit_when_done: bool = False, until_pass: int | None = None) -> None:
+def serve(
+    host: str,
+    port: int,
+    start: str | None = None,
+    plan: str | None = None,
+    stop_at: str | None = None,
+    aa: bool | None = None,
+    baseline: str | None = None,
+    candidate: str | None = None,
+    exit_when_done: bool = False,
+    until_pass: int | None = None,
+) -> None:
     base = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
     print(f"\n  progress page : {base}/\n  API (Swagger) : {base}/docs\n  status JSON   : {base}/status\n", flush=True)
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -455,10 +568,14 @@ def serve(host: str, port: int, start: str | None = None, plan: str | None = Non
         print(f"  on the network: http://{ip}:{port}/  (read-only for other devices)\n", flush=True)
     if start:
         try:
-            st = runner.start(start, plan, stop_at, aa=aa, baseline=baseline, candidate=candidate,
-                              until_pass=until_pass)
-            print(f"  started {'A/A control ' if st.get('aa') or aa else ''}campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
-                  "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n", flush=True)
+            st = runner.start(
+                start, plan, stop_at, aa=aa, baseline=baseline, candidate=candidate, until_pass=until_pass
+            )
+            print(
+                f"  started {'A/A control ' if st.get('aa') or aa else ''}campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
+                "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n",
+                flush=True,
+            )
         except (RuntimeError, ValueError, FileNotFoundError) as e:
             print(f"  could not start: {e}\n", flush=True)
             if exit_when_done:

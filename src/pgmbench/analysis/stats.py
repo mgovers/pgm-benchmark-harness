@@ -49,11 +49,24 @@ from scipy import stats
 from pgmbench.analysis.load import topology_key
 
 MIN_TRIALS = 3
-VERDICT_ORDER = ["regression", "possible regression", "inconclusive", "equivalent", "possible improvement",
-                 "improvement"]
-VERDICT_COLOR = {"regression": "#c0392b", "possible regression": "#e67e22", "inconclusive": "#95a5a6",
-                 "equivalent": "#2e86c1", "possible improvement": "#58d68d", "improvement": "#1e8449",
-                 "insufficient trials": "#d5d8dc", "error": "#000000"}
+VERDICT_ORDER = [
+    "regression",
+    "possible regression",
+    "inconclusive",
+    "equivalent",
+    "possible improvement",
+    "improvement",
+]
+VERDICT_COLOR = {
+    "regression": "#c0392b",
+    "possible regression": "#e67e22",
+    "inconclusive": "#95a5a6",
+    "equivalent": "#2e86c1",
+    "possible improvement": "#58d68d",
+    "improvement": "#1e8449",
+    "insufficient trials": "#d5d8dc",
+    "error": "#000000",
+}
 
 
 @dataclass
@@ -111,8 +124,7 @@ def trial_ratios(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
     r = reps[reps["use"] & reps["variant"].isin(s.pair)]
     if r.empty:
         return empty
-    med = r.pivot_table(index=["trial_id", "case_id", "pass_idx"], columns="variant", values=s.column,
-                        aggfunc="median")
+    med = r.pivot_table(index=["trial_id", "case_id", "pass_idx"], columns="variant", values=s.column, aggfunc="median")
     if not {num, den} <= set(med.columns):
         return empty
     # columns 'main' / 'branch' always mean denominator / numerator of the comparison
@@ -157,10 +169,16 @@ def summarize(x, s: Settings) -> dict:
     se = max(sd / np.sqrt(n), 1e-12)
     df = n - 1
     t90, t95 = stats.t.ppf(1 - s.alpha, df), stats.t.ppf(0.975, df)
-    out.update(sd_pct=100 * sd, ci90_lo=float(np.exp(m - t90 * se)), ci90_hi=float(np.exp(m + t90 * se)),
-               ci95_lo=float(np.exp(m - t95 * se)), ci95_hi=float(np.exp(m + t95 * se)),
-               p_regression=float(stats.t.sf(m / se, df)), p_improvement=float(stats.t.cdf(m / se, df)),
-               p_equivalence=float(max(stats.t.sf((m + d) / se, df), stats.t.cdf((m - d) / se, df))))
+    out.update(
+        sd_pct=100 * sd,
+        ci90_lo=float(np.exp(m - t90 * se)),
+        ci90_hi=float(np.exp(m + t90 * se)),
+        ci95_lo=float(np.exp(m - t95 * se)),
+        ci95_hi=float(np.exp(m + t95 * se)),
+        p_regression=float(stats.t.sf(m / se, df)),
+        p_improvement=float(stats.t.cdf(m / se, df)),
+        p_equivalence=float(max(stats.t.sf((m + d) / se, df), stats.t.cdf((m - d) / se, df))),
+    )
     return out
 
 
@@ -197,14 +215,34 @@ def case_table(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
         rows.append({"case_id": cid, **res})
     ct = pd.DataFrame(rows)
     # with only single-trial cases summarize() returns no spread statistics: keep the schema stable anyway
-    for col in ("ratio", "median_ratio", "sd_pct", "ci90_lo", "ci90_hi", "ci95_lo", "ci95_hi", "p_regression",
-                "p_improvement", "p_equivalence"):
+    for col in (
+        "ratio",
+        "median_ratio",
+        "sd_pct",
+        "ci90_lo",
+        "ci90_hi",
+        "ci95_lo",
+        "ci95_hi",
+        "p_regression",
+        "p_improvement",
+        "p_equivalence",
+    ):
         if col not in ct:
             ct[col] = np.nan
     if ct.empty:
         return ct, tr, reps
-    dims = ["calc", "method", "symmetric", "topology", "n_nodes", "batch", "scenarios", "threading", "load_scale",
-            "iterative"]
+    dims = [
+        "calc",
+        "method",
+        "symmetric",
+        "topology",
+        "n_nodes",
+        "batch",
+        "scenarios",
+        "threading",
+        "load_scale",
+        "iterative",
+    ]
     ct = ct.join(camp.cases.set_index("case_id")[dims], on="case_id")
     comp = camp.comparable.set_index("case_id") if len(camp.comparable) else pd.DataFrame()
     ct["comparability"] = ct["case_id"].map(comp["comparability"]) if "comparability" in comp else np.nan
@@ -221,8 +259,11 @@ def case_table(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
         ct[col] = np.nan
     eligible = ~ct["low_n"] & ct["p_regression"].notna() if "p_regression" in ct else pd.Series(False, ct.index)
     for idx in ct[eligible].groupby("comparability").groups.values():
-        for p, qcol in (("p_regression", "q_regression"), ("p_improvement", "q_improvement"),
-                        ("p_equivalence", "q_equivalence")):
+        for p, qcol in (
+            ("p_regression", "q_regression"),
+            ("p_improvement", "q_improvement"),
+            ("p_equivalence", "q_equivalence"),
+        ):
             ct.loc[idx, qcol] = bh(ct.loc[idx, p].to_numpy())
     ct["verdict"] = ct.apply(lambda r: verdict(r, s), axis=1)
     ct["label"] = ct.apply(case_label, axis=1)
@@ -257,31 +298,55 @@ def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:
     # ordered categories: groupby lists radial first, then lightly / heavily meshed
     c["topology"] = pd.Categorical(c["topology"], sorted(c["topology"].unique(), key=topology_key), ordered=True)
     rows = []
-    groups = [["part", "sym"]] + [["part", "sym", d] for d in ("calc", "method", "topology", "n_nodes", "batch",
-                                                               "load_scale")]
+    groups = [["part", "sym"]] + [
+        ["part", "sym", d] for d in ("calc", "method", "topology", "n_nodes", "batch", "load_scale")
+    ]
     for keys in groups:
         for vals, g in c.groupby(keys, observed=True):
             if vals[0].startswith("init") and keys[-1] in ("method", "batch", "load_scale"):
                 continue
             res = summarize(g["log_ratio"].to_numpy(), s)
             counts = g["verdict"].value_counts().to_dict()
-            rows.append({"dimension": " x ".join(keys[1:]) or "sym", "value": " / ".join(map(str, vals[1:])),
-                         "part": vals[0], "cases": len(g),
-                         **{k: v for k, v in res.items() if k in ("ratio", "ci90_lo", "ci90_hi", "sd_pct",
-                                                                   "p_regression", "p_improvement",
-                                                                   "p_equivalence")},
-                         **{f"#{v}": counts.get(v, 0) for v in VERDICT_ORDER}})
+            rows.append(
+                {
+                    "dimension": " x ".join(keys[1:]) or "sym",
+                    "value": " / ".join(map(str, vals[1:])),
+                    "part": vals[0],
+                    "cases": len(g),
+                    **{
+                        k: v
+                        for k, v in res.items()
+                        if k
+                        in ("ratio", "ci90_lo", "ci90_hi", "sd_pct", "p_regression", "p_improvement", "p_equivalence")
+                    },
+                    **{f"#{v}": counts.get(v, 0) for v in VERDICT_ORDER},
+                }
+            )
     out = pd.DataFrame(rows)
     # Per-dimension decision: one-sided tests over the cases of the row (population = the measured cases of
     # this design), BH across all rows. Rows overlap (each case appears once per dimension), so the BH
     # adjustment is approximate (positively dependent tests, for which BH remains valid).
-    for p, q in (("p_regression", "q_regression"), ("p_improvement", "q_improvement"),
-                 ("p_equivalence", "q_equivalence")):
+    for p, q in (
+        ("p_regression", "q_regression"),
+        ("p_improvement", "q_improvement"),
+        ("p_equivalence", "q_equivalence"),
+    ):
         out[q] = bh(out[p].to_numpy()) if p in out else np.nan
-    out["verdict"] = out.apply(lambda r: verdict(r, s) if r["cases"] >= MIN_TRIALS else "insufficient cases",
-                               axis=1)
-    lead = ["dimension", "value", "part", "cases", "verdict", "ratio", "ci90_lo", "ci90_hi", "q_regression",
-            "q_improvement", "q_equivalence", "sd_pct"]
+    out["verdict"] = out.apply(lambda r: verdict(r, s) if r["cases"] >= MIN_TRIALS else "insufficient cases", axis=1)
+    lead = [
+        "dimension",
+        "value",
+        "part",
+        "cases",
+        "verdict",
+        "ratio",
+        "ci90_lo",
+        "ci90_hi",
+        "q_regression",
+        "q_improvement",
+        "q_equivalence",
+        "sd_pct",
+    ]
     return out[lead + [c for c in out.columns if c.startswith("#")]]
 
 
@@ -294,10 +359,12 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
     out = []
     for sym, g in c.groupby("symmetric"):
         cm = g["calc"] + "." + g["method"]
-        cols = {"intercept": np.ones(len(g)),
-                "log10(n_nodes)": np.log10(g["n_nodes"].to_numpy(float)),
-                "log10(scenarios)": np.log10(g["scenarios"].clip(lower=1).to_numpy(float)),
-                "log2(load_scale)": np.log2(g["load_scale"].to_numpy(float))}
+        cols = {
+            "intercept": np.ones(len(g)),
+            "log10(n_nodes)": np.log10(g["n_nodes"].to_numpy(float)),
+            "log10(scenarios)": np.log10(g["scenarios"].clip(lower=1).to_numpy(float)),
+            "log2(load_scale)": np.log2(g["load_scale"].to_numpy(float)),
+        }
         for lvl in sorted(cm.unique())[1:]:
             cols[f"[{lvl}]"] = (cm == lvl).to_numpy(float)
         topos = sorted(g["topology"].unique(), key=topology_key)  # reference level: radial
@@ -317,9 +384,17 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
         tcrit = stats.t.ppf(0.975, max(n - k, 1))
         ref = f"{min(cm.unique())} / {topos[0]}"
         for name, b, se in zip(cols, beta, bse):
-            out.append({"subset": "sym" if sym else "asym", "term": name, "effect_pct": 100 * (np.exp(b) - 1),
-                        "ci95_lo_pct": 100 * (np.exp(b - tcrit * se) - 1),
-                        "ci95_hi_pct": 100 * (np.exp(b + tcrit * se) - 1), "cases": n, "reference": ref})
+            out.append(
+                {
+                    "subset": "sym" if sym else "asym",
+                    "term": name,
+                    "effect_pct": 100 * (np.exp(b) - 1),
+                    "ci95_lo_pct": 100 * (np.exp(b - tcrit * se) - 1),
+                    "ci95_hi_pct": 100 * (np.exp(b + tcrit * se) - 1),
+                    "cases": n,
+                    "reference": ref,
+                }
+            )
     return pd.DataFrame(out)
 
 
@@ -351,9 +426,16 @@ def aa_bias(ct_aa: pd.DataFrame, s: Settings) -> dict:
         flags.append(f"{int(sig.sum())} of {len(c)} A/A cases significant (expected <= {max(2, s.alpha * len(c)):.0f})")
     hw = 100 * (np.sqrt(c["ci90_hi"] / c["ci90_lo"]) - 1)
     status = "bias suspected" if flags else ("shift" if warnings else "ok")
-    return {"cases": len(c), "mean_ratio": res.get("ratio"), "ci90_lo": lo, "ci90_hi": hi,
-            "significant": int(sig.sum()), "median_ci90_halfwidth_pct": float(np.median(hw)) if len(hw) else None,
-            "status": status, "flags": flags + warnings}
+    return {
+        "cases": len(c),
+        "mean_ratio": res.get("ratio"),
+        "ci90_lo": lo,
+        "ci90_hi": hi,
+        "significant": int(sig.sum()),
+        "median_ci90_halfwidth_pct": float(np.median(hw)) if len(hw) else None,
+        "status": status,
+        "flags": flags + warnings,
+    }
 
 
 def order_effects(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
@@ -381,13 +463,28 @@ def order_effects(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:
         for (slot, val), g in r.groupby(["variant", kind]):
             x = g["dev"].to_numpy()
             se = np.std(x, ddof=1) / np.sqrt(len(x)) if len(x) > 1 else np.nan
-            rows.append({"effect": kind, "slot": slot, "value": str(val), "reps": len(x),
-                         "mean_dev_pct": 100 * float(np.mean(x)), "se_pct": 100 * float(se)})
+            rows.append(
+                {
+                    "effect": kind,
+                    "slot": slot,
+                    "value": str(val),
+                    "reps": len(x),
+                    "mean_dev_pct": 100 * float(np.mean(x)),
+                    "se_pct": 100 * float(se),
+                }
+            )
     return pd.DataFrame(rows)
 
 
-def planned_trials(camp, s: Settings, pairs: list[tuple[str, str]], target_ci: float, max_trials: int,
-                   min_trials: int = MIN_TRIALS, min_bucket: int = 8) -> pd.DataFrame:
+def planned_trials(
+    camp,
+    s: Settings,
+    pairs: list[tuple[str, str]],
+    target_ci: float,
+    max_trials: int,
+    min_trials: int = MIN_TRIALS,
+    min_bucket: int = 8,
+) -> pd.DataFrame:
     """Adaptive allocation: trials each case should get. Cases are bucketed by estimated cost per rep (one bucket
     per decade, merged downwards until it holds `min_bucket` measured cases); per bucket the per-trial SD of the
     log-ratio is pooled (root mean variance) over its cases and over all comparisons, and the bucket needs

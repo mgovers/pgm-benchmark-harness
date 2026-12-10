@@ -33,8 +33,7 @@ def batch_scenarios(b: str) -> int:
 
 
 def batch_order(values) -> list[str]:
-    return sorted({str(v) for v in values}, key=lambda b: (b != "init", b != "single",
-                                                            int(b) if b.isdigit() else 0))
+    return sorted({str(v) for v in values}, key=lambda b: (b != "init", b != "single", int(b) if b.isdigit() else 0))
 
 
 @dataclass
@@ -67,8 +66,11 @@ def _case_dims(df: pd.DataFrame, specs: dict) -> pd.DataFrame:
 
 def _comparability(validation: pd.DataFrame, view: pd.DataFrame) -> pd.DataFrame:
     """Iteration counts (SQL view) + result values (summary JSON) -> one row per case."""
-    comp = view.set_index("case_id").copy() if len(view) else pd.DataFrame(
-        columns=["comparability", "main_max_iter", "branch_max_iter"]).rename_axis("case_id")
+    comp = (
+        view.set_index("case_id").copy()
+        if len(view)
+        else pd.DataFrame(columns=["comparability", "main_max_iter", "branch_max_iter"]).rename_axis("case_id")
+    )
     if len(validation) == 0:
         return comp
     summ = {(r.case_id, r.variant): json.loads(r.summary) if r.summary else {} for r in validation.itertuples()}
@@ -80,13 +82,17 @@ def _comparability(validation: pd.DataFrame, view: pd.DataFrame) -> pd.DataFrame
         diffs = [abs(x - y) / max(abs(x), 1e-12) for x, y in zip(va, vb) if x is not None and y is not None]
         rel[cid] = max(diffs) if diffs else np.nan
         has_results[cid] = bool(a) or bool(b)  # init-only cases produce no results
-        checked[cid] = "all" if a.get("all_scenarios_checked") else ("n/a" if "sample_u_pu_mean" not in a
-                                                                     else "sampled")
+        checked[cid] = (
+            "all" if a.get("all_scenarios_checked") else ("n/a" if "sample_u_pu_mean" not in a else "sampled")
+        )
     comp["result_max_rel_diff"] = pd.Series(rel)
     comp["iter_check"] = pd.Series(checked)
     # NaN (a result missing or not finite in one build) is not evidence of equality; init-only cases have none
-    bad = ((comp["comparability"] == "comparable") & pd.Series(has_results).reindex(comp.index, fill_value=False)
-           & ~(comp["result_max_rel_diff"] <= RESULT_TOL))
+    bad = (
+        (comp["comparability"] == "comparable")
+        & pd.Series(has_results).reindex(comp.index, fill_value=False)
+        & ~(comp["result_max_rel_diff"] <= RESULT_TOL)
+    )
     comp.loc[bad, "comparability"] = "result_mismatch"
     return comp
 
@@ -126,5 +132,4 @@ def load(campaign: str) -> Campaign:
         core = _case_dims(core, specs)
         core = _timed(core, ("init_core", "calc_core"), ("init_cycles", "calc_cycles"))
         core["t_wall"] = np.where(core["batch"] == "init", core["init_wall"], core["calc_wall"])
-    return Campaign(campaign, meta, cases, trials, reps, core, validation, comparable.reset_index(), pruned,
-                    sessions)
+    return Campaign(campaign, meta, cases, trials, reps, core, validation, comparable.reset_index(), pruned, sessions)

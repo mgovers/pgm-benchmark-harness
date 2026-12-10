@@ -96,7 +96,7 @@ def place_controller(others: list[int]) -> None:
             p.cpu_affinity(others)
         if sys.platform == "win32":
             p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-    except (psutil.Error, OSError):
+    except psutil.Error, OSError:
         pass
 
 
@@ -111,7 +111,9 @@ def host_info() -> dict:
         "physical_cpus": psutil.cpu_count(logical=False),
         "efficiency_classes": sorted({s["eff"] for s in sets}),
         "memory_gb": round(vm.total / 2**30, 1),
-        "power_plugged": getattr(psutil.sensors_battery(), "power_plugged", None) if hasattr(psutil, "sensors_battery") else None,
+        "power_plugged": getattr(psutil.sensors_battery(), "power_plugged", None)
+        if hasattr(psutil, "sensors_battery")
+        else None,
     }
 
 

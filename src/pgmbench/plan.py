@@ -35,13 +35,36 @@ ALL_METHODS = {
     "se": ["iterative_linear", "newton_raphson"],
     "sc": ["iec60909"],
 }
-ITERATIVE = {("pf", "newton_raphson"), ("pf", "iterative_current"), ("se", "iterative_linear"),
-             ("se", "newton_raphson")}
+ITERATIVE = {
+    ("pf", "newton_raphson"),
+    ("pf", "iterative_current"),
+    ("se", "iterative_linear"),
+    ("se", "newton_raphson"),
+}
 
-PLAN_KEYS = ("seed", "reps", "core_reps", "warmup", "passes", "cooldown_s", "max_rep_seconds",
-             "rep_timeout_factor", "validate_samples", "cost_budget", "stop_at", "aa",
-             "baseline", "candidate", "control", "control_env", "order", "adaptive", "max_trials",
-             "target_ci", "adaptive_max_cost")
+PLAN_KEYS = (
+    "seed",
+    "reps",
+    "core_reps",
+    "warmup",
+    "passes",
+    "cooldown_s",
+    "max_rep_seconds",
+    "rep_timeout_factor",
+    "validate_samples",
+    "cost_budget",
+    "stop_at",
+    "aa",
+    "baseline",
+    "candidate",
+    "control",
+    "control_env",
+    "order",
+    "adaptive",
+    "max_trials",
+    "target_ci",
+    "adaptive_max_cost",
+)
 ORDERS = ("abba", "random")
 
 
@@ -141,8 +164,10 @@ def _apply(plan: Plan, raw: dict) -> Plan:
     if plan.core_reps not in (0,) and plan.core_reps < 3:
         raise ValueError("core_reps must be 0 or >= 3")
     if plan.order == "abba" and (plan.reps % 2 == 0 or (plan.core_reps and plan.core_reps % 2 == 0)):
-        raise ValueError("reps and core_reps must be odd: ABAB.. pairs with alternating order then give both "
-                         "variants the same number of reps that directly follow a rep of the same variant")
+        raise ValueError(
+            "reps and core_reps must be odd: ABAB.. pairs with alternating order then give both "
+            "variants the same number of reps that directly follow a rep of the same variant"
+        )
     plan.dims = raw["dims"]
     if "methods" in raw:
         plan.methods = raw["methods"]
@@ -169,9 +194,15 @@ def plan_from_raw(raw: dict) -> Plan:
 CALL_OVERHEAD_US = 300.0  # Python wrapper + dataset conversion per calculate call (dominates tiny grids)
 INIT_US_PER_NODE = 0.5
 # per node per scenario, symmetric, radial
-WORK_US = {("pf", "linear"): 0.36, ("pf", "linear_current"): 0.36, ("pf", "newton_raphson"): 0.85,
-           ("pf", "iterative_current"): 0.6, ("se", "iterative_linear"): 1.8, ("se", "newton_raphson"): 3.5,
-           ("sc", "iec60909"): 0.3}
+WORK_US = {
+    ("pf", "linear"): 0.36,
+    ("pf", "linear_current"): 0.36,
+    ("pf", "newton_raphson"): 0.85,
+    ("pf", "iterative_current"): 0.6,
+    ("se", "iterative_linear"): 1.8,
+    ("se", "newton_raphson"): 3.5,
+    ("sc", "iec60909"): 0.3,
+}
 ASYM_FACTOR = {"pf": 4.0, "se": 3.0, "sc": 3.0}
 
 
@@ -210,8 +241,12 @@ def expand(plan: Plan) -> list[dict]:
     d = plan.dims
     cases: dict[str, dict] = {}
     for calc, sym, topo, n, batch, thr, ls in itertools.product(
-        d.get("calc", ["pf", "se", "sc"]), d.get("symmetric", [True, False]),
-        d.get("topology", ["radial", "light", "heavy"]), d["n_nodes"], d["batch"], d.get("threading", [-1]),
+        d.get("calc", ["pf", "se", "sc"]),
+        d.get("symmetric", [True, False]),
+        d.get("topology", ["radial", "light", "heavy"]),
+        d["n_nodes"],
+        d["batch"],
+        d.get("threading", [-1]),
         d.get("load_scale", [1.0]),
     ):
         if batch == "init" and float(ls) != 1.0:
@@ -220,9 +255,18 @@ def expand(plan: Plan) -> list[dict]:
             continue  # pf inputs do not depend on `symmetric`: the asym init case would duplicate the sym one
         methods = ["-"] if batch == "init" else plan.methods.get(calc, ALL_METHODS[calc])
         for method in methods:
-            c = {"calc": calc, "method": method, "symmetric": bool(sym), "topology": topo, "n_nodes": int(n),
-                 "batch": batch, "threading": int(thr), "load_scale": float(ls), "seed": int(plan.seed),
-                 "output": d.get("output", ["node"])}
+            c = {
+                "calc": calc,
+                "method": method,
+                "symmetric": bool(sym),
+                "topology": topo,
+                "n_nodes": int(n),
+                "batch": batch,
+                "threading": int(thr),
+                "load_scale": float(ls),
+                "seed": int(plan.seed),
+                "output": d.get("output", ["node"]),
+            }
             c["iterative"] = (calc, method) in ITERATIVE
             c["cost"] = est_cost(c)
             if c["cost"] > plan.cost_budget:

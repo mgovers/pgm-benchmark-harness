@@ -82,8 +82,9 @@ def harness_equivalent(stored: dict | None, current: dict) -> bool:
         return True
     if set(stored) != set(current):
         return False
-    return all(stored[f] == current[f] or stored[f] in EQUIVALENT_HARNESS.get(f, {}).get(current[f], set())
-               for f in current)
+    return all(
+        stored[f] == current[f] or stored[f] in EQUIVALENT_HARNESS.get(f, {}).get(current[f], set()) for f in current
+    )
 
 
 def harness_fingerprint() -> dict:
@@ -120,13 +121,31 @@ class Worker:
             lib = self.info.get("ld_library_path")
             if lib:  # Homebrew compiler runtime (see build.WSL_RUNTIME_LIB)
                 pin = ["env", f"LD_LIBRARY_PATH={lib}", *pin]
-            cmd = ["wsl.exe", "-d", self.info.get("wsl_distro", wsl_distro()), "--cd", "/", "--exec", *pin,
-                   self.info["python_path"], "-u", "-I", to_wsl_path(paths.WORKER_MAIN), self.tag]
+            cmd = [
+                "wsl.exe",
+                "-d",
+                self.info.get("wsl_distro", wsl_distro()),
+                "--cd",
+                "/",
+                "--exec",
+                *pin,
+                self.info["python_path"],
+                "-u",
+                "-I",
+                to_wsl_path(paths.WORKER_MAIN),
+                self.tag,
+            ]
         else:
             cmd = [str(paths.env_python(self.env)), "-u", "-I", str(paths.WORKER_MAIN)]
         self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-            cwd=str(paths.ROOT), env=_worker_env(),
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            cwd=str(paths.ROOT),
+            env=_worker_env(),
         )
         self.q: queue.Queue = queue.Queue()
         self.stderr_tail: list[str] = []
@@ -153,11 +172,12 @@ class Worker:
         if self.wsl:
             root = self.info["env_root"].rstrip("/") + "/"
             if not h["pgm_file"].startswith(root) or h.get("platform") != "linux":
-                raise WorkerError(f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, "
-                                  f"not from {root}")
+                raise WorkerError(
+                    f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, not from {root}"
+                )
             try:  # the wsl.exe relay itself: keep it off the other cores' way is not needed, but HIGH is harmless
                 sysinfo.place_worker(self.proc.pid, None)
-            except (psutil.Error, OSError):
+            except psutil.Error, OSError:
                 pass
             aff = h.get("affinity")
             ok = self.bench_cpu is None or aff == [self.bench_cpu]
@@ -167,8 +187,9 @@ class Worker:
             return h
         expected = (paths.ENVS / self.env).resolve()
         if expected not in Path(h["pgm_file"]).resolve().parents:
-            raise WorkerError(f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, "
-                              f"not from {expected}")
+            raise WorkerError(
+                f"{self.variant} worker imported power_grid_model from {h['pgm_file']}, not from {expected}"
+            )
         # place the launcher and the real interpreter (different pids for a venv launcher)
         for pid in {self.proc.pid, self.pid}:
             sysinfo.place_worker(pid, self.bench_cpu)
@@ -198,14 +219,26 @@ class Worker:
     def kill(self):
         if self.wsl and self.proc.poll() is None:  # Linux process: kill it inside WSL by its tag, never via psutil
             try:
-                subprocess.run(["wsl.exe", "-d", self.info.get("wsl_distro", wsl_distro()), "--exec", "pkill",
-                                "-9", "-f", self.tag], capture_output=True, timeout=30)
-            except (OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    [
+                        "wsl.exe",
+                        "-d",
+                        self.info.get("wsl_distro", wsl_distro()),
+                        "--exec",
+                        "pkill",
+                        "-9",
+                        "-f",
+                        self.tag,
+                    ],
+                    capture_output=True,
+                    timeout=30,
+                )
+            except OSError, subprocess.TimeoutExpired:
                 pass
         for pid in ({self.proc.pid} if self.wsl else {self.pid, self.proc.pid}) - {None}:
             try:
                 psutil.Process(pid).kill()
-            except (psutil.Error, OSError):
+            except psutil.Error, OSError:
                 pass
         try:
             self.proc.wait(timeout=10)
@@ -255,9 +288,18 @@ class Runner:
     def running(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
-    def start(self, campaign: str, plan_name: str | None, stop_at: str | None, passes: int | None = None,
-              allow_rebuilt: bool = False, aa: bool | None = None, baseline: str | None = None,
-              candidate: str | None = None, until_pass: int | None = None) -> dict:
+    def start(
+        self,
+        campaign: str,
+        plan_name: str | None,
+        stop_at: str | None,
+        passes: int | None = None,
+        allow_rebuilt: bool = False,
+        aa: bool | None = None,
+        baseline: str | None = None,
+        candidate: str | None = None,
+        until_pass: int | None = None,
+    ) -> dict:
         """until_pass: end this run once passes 1..until_pass are complete (reason 'pass limit reached'),
         without changing the campaign's frozen plan; a later run without it continues (and does the adaptive
         phase once all base passes are done; until_pass = passes stops before it). Lets several campaigns
@@ -265,15 +307,16 @@ class Runner:
         if until_pass is not None and until_pass < 1:
             raise ValueError("until_pass must be >= 1")
         with self.start_lock:  # two quick /start calls must not start two runner threads
-            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline, candidate,
-                               until_pass)
+            return self._start(campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline, candidate, until_pass)
 
-    def _start(self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline=None, candidate=None,
-               until_pass=None) -> dict:
+    def _start(
+        self, campaign, plan_name, stop_at, passes, allow_rebuilt, aa, baseline=None, candidate=None, until_pass=None
+    ) -> dict:
         if self.running():
             raise RuntimeError("a campaign is already running; stop it first")
-        store, plan, cases = self._open_campaign(campaign, plan_name, allow_rebuilt, aa, baseline,
-                                                 candidate)  # errors -> caller
+        store, plan, cases = self._open_campaign(
+            campaign, plan_name, allow_rebuilt, aa, baseline, candidate
+        )  # errors -> caller
         try:  # explicit stop_at wins; otherwise the plan's pre-configured one (if any)
             stop_dt = sysinfo.parse_stop_at(stop_at or plan.stop_at)
         except ValueError:
@@ -284,10 +327,14 @@ class Runner:
         self.until_pass = until_pass
         self.stop_mode = None
         self._token += 1
-        self._status = {"state": "starting", "campaign": campaign,
-                        "stop_at": stop_dt.isoformat(timespec="minutes") if stop_dt else None}
-        self.thread = threading.Thread(target=self._run_safe, name="runner", daemon=True,
-                                       args=(campaign, store, plan, cases, stop_dt, self._token))
+        self._status = {
+            "state": "starting",
+            "campaign": campaign,
+            "stop_at": stop_dt.isoformat(timespec="minutes") if stop_dt else None,
+        }
+        self.thread = threading.Thread(
+            target=self._run_safe, name="runner", daemon=True, args=(campaign, store, plan, cases, stop_dt, self._token)
+        )
         self.thread.start()
         return self.status()
 
@@ -302,9 +349,15 @@ class Runner:
         return self.status()
 
     # ------------------------------------------------------------------ campaign setup
-    def _open_campaign(self, campaign: str, plan_name: str | None, allow_rebuilt: bool,
-                       aa: bool | None = None, baseline: str | None = None,
-                       candidate: str | None = None) -> tuple[Store, Plan, list[dict]]:
+    def _open_campaign(
+        self,
+        campaign: str,
+        plan_name: str | None,
+        allow_rebuilt: bool,
+        aa: bool | None = None,
+        baseline: str | None = None,
+        candidate: str | None = None,
+    ) -> tuple[Store, Plan, list[dict]]:
         db_path = paths.RESULTS / campaign / "results.sqlite"
         if not db_path.exists():  # validate before creating anything on disk
             if not plan_name:
@@ -335,17 +388,27 @@ class Runner:
             stored_plan_obj = plan_from_raw(stored) if stored else Plan(name="?")
             slot_envs = stored_plan_obj.slot_envs
             slots = stored_plan_obj.slots
-            if stored_plan_obj.aa or (stored_plan_obj.control and
-                                      slot_envs["control"] == aa_env_name(stored_plan_obj.baseline)):
+            if stored_plan_obj.aa or (
+                stored_plan_obj.control and slot_envs["control"] == aa_env_name(stored_plan_obj.baseline)
+            ):
                 ensure_aa_env(stored_plan_obj.baseline)
-            if baseline is not None and baseline != stored_plan_obj.baseline or \
-                    candidate is not None and candidate != stored_plan_obj.candidate:
-                raise ValueError(f"campaign {campaign!r} compares {stored_plan_obj.baseline} vs "
-                                 f"{stored_plan_obj.candidate}; the pairing cannot change on resume")
-        builds = {slot: load_build_infos([slot_envs[slot]])[slot_envs[slot]] | {"env": slot_envs[slot]}
-                  for slot in slots}
-        build_key = {v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]}  # env follows from the frozen plan
-                     for v, b in builds.items()}
+            if (
+                baseline is not None
+                and baseline != stored_plan_obj.baseline
+                or candidate is not None
+                and candidate != stored_plan_obj.candidate
+            ):
+                raise ValueError(
+                    f"campaign {campaign!r} compares {stored_plan_obj.baseline} vs "
+                    f"{stored_plan_obj.candidate}; the pairing cannot change on resume"
+                )
+        builds = {
+            slot: load_build_infos([slot_envs[slot]])[slot_envs[slot]] | {"env": slot_envs[slot]} for slot in slots
+        }
+        build_key = {
+            v: {"sha": b["sha"], "wheel_sha256": b["wheel_sha256"]}  # env follows from the frozen plan
+            for v, b in builds.items()
+        }
         harness = harness_fingerprint()
         store = Store(db_path)
         try:
@@ -365,17 +428,22 @@ class Runner:
                 if plan_name and plan_name != plan.name:
                     raise ValueError(f"campaign {campaign!r} uses plan {plan.name!r}, not {plan_name!r}")
                 if aa is not None and aa != plan.aa:
-                    raise ValueError(f"campaign {campaign!r} is {'an' if plan.aa else 'not an'} A/A campaign; "
-                                     "aa cannot change on resume")
+                    raise ValueError(
+                        f"campaign {campaign!r} is {'an' if plan.aa else 'not an'} A/A campaign; "
+                        "aa cannot change on resume"
+                    )
                 problems = []
                 if store.get_meta("build_key") != build_key:
                     problems.append(f"wheels differ: {store.get_meta('build_key')} != {build_key}")
                 if not harness_equivalent(store.get_meta("harness"), harness):
                     problems.append(f"worker/generator code differs: {store.get_meta('harness')} != {harness}")
                 if problems and not allow_rebuilt:
-                    raise ValueError(f"campaign {campaign!r} cannot be resumed apples-to-apples: "
-                                     + "; ".join(problems) + ". Start a new campaign (or pass allow_rebuilt=true"
-                                     " if you know what you are doing).")
+                    raise ValueError(
+                        f"campaign {campaign!r} cannot be resumed apples-to-apples: "
+                        + "; ".join(problems)
+                        + ". Start a new campaign (or pass allow_rebuilt=true"
+                        " if you know what you are doing)."
+                    )
                 if problems:
                     store.set_meta(f"resumed_with_changes_{now()}", problems)
                 cases = store.load_cases()  # frozen at creation: plan/cost-model edits do not apply
@@ -412,10 +480,13 @@ class Runner:
                 self.workers = {v: Worker(v, bench_cpu, env) for v, env in slot_envs.items()}
                 hello = {v: w.hello() for v, w in self.workers.items()}
                 current = harness_fingerprint()  # also on every respawn: the code on disk may have changed
-                if any(h["worker_files"] != current for h in hello.values()) or \
-                        any(h["worker_files"] != self._harness for h in hello.values()):
-                    raise RuntimeError(f"worker code changed since the run started: "
-                                       f"{[h['worker_files'] for h in hello.values()]} != {self._harness}")
+                if any(h["worker_files"] != current for h in hello.values()) or any(
+                    h["worker_files"] != self._harness for h in hello.values()
+                ):
+                    raise RuntimeError(
+                        f"worker code changed since the run started: "
+                        f"{[h['worker_files'] for h in hello.values()]} != {self._harness}"
+                    )
                 if len({h["numpy_version"] for h in hello.values()}) > 1:
                     raise RuntimeError(f"numpy differs between variant envs: {hello}")
                 return hello
@@ -433,6 +504,7 @@ class Runner:
 
     def _start_watchdog(self, stop_dt, token):
         """Cancels the running trial at the deadline, also after a graceful stop request. Bound to one run."""
+
         def watchdog():
             while self.running() and self._token == token:
                 if dt.datetime.now() >= stop_dt:
@@ -440,6 +512,7 @@ class Runner:
                         self.stop("immediate")
                     return
                 time.sleep(1.0)
+
         threading.Thread(target=watchdog, daemon=True).start()
 
     def _run(self, campaign, store: Store, plan: Plan, cases: list[dict], stop_dt, token):
@@ -452,22 +525,38 @@ class Runner:
         _write_active(plan.slot_envs)
         try:
             hello = self._spawn(bench_cpu, plan.slot_envs)
-            self._set(state="running", campaign=campaign, plan=plan.name, aa=plan.aa, slots=plan.slot_envs,
-                      order=plan.order, adaptive=plan.adaptive, aa_check=store.get_meta("aa_check"),
-                      session=session, bench_cpu=bench_cpu,
-                      n_cases=len(cases), passes=plan.passes if plan.passes > 0 else "unlimited",
-                      workers={v: {"pid": h["pid"], **h["placement"]} for v, h in hello.items()},
-                      started_at=now(), **store.counts())
+            self._set(
+                state="running",
+                campaign=campaign,
+                plan=plan.name,
+                aa=plan.aa,
+                slots=plan.slot_envs,
+                order=plan.order,
+                adaptive=plan.adaptive,
+                aa_check=store.get_meta("aa_check"),
+                session=session,
+                bench_cpu=bench_cpu,
+                n_cases=len(cases),
+                passes=plan.passes if plan.passes > 0 else "unlimited",
+                workers={v: {"pid": h["pid"], **h["placement"]} for v, h in hello.items()},
+                started_at=now(),
+                **store.counts(),
+            )
             if stop_dt:
                 self._start_watchdog(stop_dt, token)
             reason = self._loop(store, plan, cases, session, bench_cpu, stop_dt)
         finally:
             _clear_active()
             store.end_session(session, reason)
-            self._set(state="finished" if reason.startswith(("plan complete", "nothing left to run",
-                                                              "pass limit reached")) else
-                      ("error" if reason == "error" else "stopped"),
-                      end_reason=reason, current=None, ended_at=now(), **store.counts())
+            self._set(
+                state="finished"
+                if reason.startswith(("plan complete", "nothing left to run", "pass limit reached"))
+                else ("error" if reason == "error" else "stopped"),
+                end_reason=reason,
+                current=None,
+                ended_at=now(),
+                **store.counts(),
+            )
 
     def _loop(self, store, plan, cases, session, bench_cpu, stop_dt) -> str:
         pass_idx = 0
@@ -483,12 +572,17 @@ class Runner:
             todo = [c for c in order if (c["id"], pass_idx) not in done]
             ran = 0
             for i, case in enumerate(todo):
-                if (r := self._stop_reason(stop_dt)):
+                if r := self._stop_reason(stop_dt):
                     return r
                 if self._skip(store, cases, case):
                     continue
-                self._set(pass_idx=pass_idx, pass_done=len(order) - len(todo) + i, pass_total=len(order),
-                          current=case["id"], trial_started=time.time())
+                self._set(
+                    pass_idx=pass_idx,
+                    pass_done=len(order) - len(todo) + i,
+                    pass_total=len(order),
+                    current=case["id"],
+                    trial_started=time.time(),
+                )
                 try:
                     self._trial(store, plan, case, pass_idx, session, bench_cpu)
                     done.add((case["id"], pass_idx))
@@ -501,9 +595,17 @@ class Runner:
                     crashes[case["id"]] = crashes.get(case["id"], 0) + 1
                     self._set(last_error=f"{case['id']}: {e}"[:1000])
                     # record the failure for this pass (the case is retried in the next pass)
-                    store.save_trial({"case_id": case["id"], "pass_idx": pass_idx, "session_id": session,
-                                      "status": "error", "started_at": now(), "note": f"{type(e).__name__}: {e}"[:500]},
-                                     [])
+                    store.save_trial(
+                        {
+                            "case_id": case["id"],
+                            "pass_idx": pass_idx,
+                            "session_id": session,
+                            "status": "error",
+                            "started_at": now(),
+                            "note": f"{type(e).__name__}: {e}"[:500],
+                        },
+                        [],
+                    )
                     done.add((case["id"], pass_idx))
                     if isinstance(e, TimeoutError):
                         store.prune(case["id"], f"timeout: {e}"[:300])
@@ -536,8 +638,17 @@ class Runner:
                 return "cancelled"
             crashes[case["id"]] = crashes.get(case["id"], 0) + 1
             self._set(last_error=f"{case['id']}: {e}"[:1000])
-            store.save_trial({"case_id": case["id"], "pass_idx": pass_idx, "session_id": session,
-                              "status": "error", "started_at": now(), "note": f"{type(e).__name__}: {e}"[:500]}, [])
+            store.save_trial(
+                {
+                    "case_id": case["id"],
+                    "pass_idx": pass_idx,
+                    "session_id": session,
+                    "status": "error",
+                    "started_at": now(),
+                    "note": f"{type(e).__name__}: {e}"[:500],
+                },
+                [],
+            )
             if isinstance(e, TimeoutError):
                 store.prune(case["id"], f"timeout: {e}"[:300])
             elif crashes[case["id"]] >= 2:
@@ -555,8 +666,11 @@ class Runner:
         ran_in_round = False
         while True:
             done = store.done_keys()
-            need = [by_id[cid] for cid in self._adaptive_needs(store, plan)
-                    if cid in by_id and (cid, pass_idx) not in done and not self._skip(store, cases, by_id[cid])]
+            need = [
+                by_id[cid]
+                for cid in self._adaptive_needs(store, plan)
+                if cid in by_id and (cid, pass_idx) not in done and not self._skip(store, cases, by_id[cid])
+            ]
             if not need:
                 if any(k[1] == pass_idx for k in done):  # this round is finished: recompute for the next one
                     if ran_in_round:
@@ -566,11 +680,17 @@ class Runner:
                     continue
                 return "plan complete (adaptive: every case has its planned trials)"
             for i, case in enumerate(need):
-                if (r := self._stop_reason(stop_dt)):
+                if r := self._stop_reason(stop_dt):
                     return r
-                self._set(pass_idx=pass_idx, phase="adaptive", pass_done=i, pass_total=len(need),
-                          current=case["id"], trial_started=time.time())
-                if (r := self._run_case(store, plan, case, pass_idx, session, bench_cpu, crashes)):
+                self._set(
+                    pass_idx=pass_idx,
+                    phase="adaptive",
+                    pass_done=i,
+                    pass_total=len(need),
+                    current=case["id"],
+                    trial_started=time.time(),
+                )
+                if r := self._run_case(store, plan, case, pass_idx, session, bench_cpu, crashes):
                     return self._stop_reason(stop_dt) or r
                 ran_in_round = True
                 self._set(**store.counts())
@@ -587,11 +707,14 @@ class Runner:
         camp = aload.load(store.path.parent.name)
         pairs = [("branch", "main")] + ([("control", "main")] if plan.control else [])
         plan_t = planned_trials(camp, Settings(), pairs, plan.target_ci, plan.max_trials)
-        comp = dict(zip(camp.comparable["case_id"], camp.comparable["comparability"])) \
-            if len(camp.comparable) else {}
-        out = [cid for cid, row in plan_t.iterrows()
-               if row["trials_all"] < row["planned"] and row["cost"] <= plan.adaptive_max_cost
-               and comp.get(cid, "comparable") == "comparable"]
+        comp = dict(zip(camp.comparable["case_id"], camp.comparable["comparability"])) if len(camp.comparable) else {}
+        out = [
+            cid
+            for cid, row in plan_t.iterrows()
+            if row["trials_all"] < row["planned"]
+            and row["cost"] <= plan.adaptive_max_cost
+            and comp.get(cid, "comparable") == "comparable"
+        ]
         return sorted(out, key=lambda c: (plan_t.at[c, "cost"], c))
 
     def _aa_check(self, store, plan) -> None:
@@ -624,8 +747,11 @@ class Runner:
         if reason is not None:
             return not reason.startswith("too_slow:")
         for c in cases:
-            if c["id"] != case["id"] and pruned.get(c["id"], "").startswith(("too_slow:", "timeout:")) \
-                    and dominates(case, c):
+            if (
+                c["id"] != case["id"]
+                and pruned.get(c["id"], "").startswith(("too_slow:", "timeout:"))
+                and dominates(case, c)
+            ):
                 store.prune(case["id"], f"dominated by {c['id']}")
                 return True
         return False
@@ -642,18 +768,29 @@ class Runner:
         self._check_cancel()
         per = psutil.cpu_percent(percpu=True)
         others = [p for i, p in enumerate(per) if i != bench_cpu]
-        keys = ("init_wall", "calc_wall", "init_cycles", "calc_cycles", "error") + \
-            (("init_core", "calc_core") if core else ())
-        return {"variant": variant, "rep": rep, "seq": seq, "started_at": t_start,
-                "sys_cpu_pct": sum(others) / max(len(others), 1), **{k: r.get(k) for k in keys}}
+        keys = ("init_wall", "calc_wall", "init_cycles", "calc_cycles", "error") + (
+            ("init_core", "calc_core") if core else ()
+        )
+        return {
+            "variant": variant,
+            "rep": rep,
+            "seq": seq,
+            "started_at": t_start,
+            "sys_cpu_pct": sum(others) / max(len(others), 1),
+            **{k: r.get(k) for k in keys},
+        }
 
     def _trial(self, store: Store, plan: Plan, case: dict, pass_idx: int, session: int, bench_cpu):
         started = now()
-        fps = {v: w.call({"cmd": "prepare", "case": case}, timeout=900)["fingerprint"]
-               for v, w in self.workers.items()}
+        fps = {v: w.call({"cmd": "prepare", "case": case}, timeout=900)["fingerprint"] for v, w in self.workers.items()}
         self._check_cancel()
-        trial = {"case_id": case["id"], "pass_idx": pass_idx, "session_id": session, "started_at": started,
-                 "fingerprint": fps["main"]}
+        trial = {
+            "case_id": case["id"],
+            "pass_idx": pass_idx,
+            "session_id": session,
+            "started_at": started,
+            "fingerprint": fps["main"],
+        }
         if len(set(fps.values())) > 1:
             trial.update(status="error", note=f"input fingerprint mismatch between variants {fps}")
             store.save_trial(trial, [])
@@ -667,8 +804,10 @@ class Runner:
         rep_timeout = max(60.0, plan.max_rep_seconds * plan.rep_timeout_factor)
         if case["id"] not in store.validated():
             for v, w in ((v, self.workers[v]) for v in VARIANTS):  # control = baseline build: not validated again
-                val = w.call({"cmd": "validate", "samples": plan.validate_samples},
-                             timeout=rep_timeout * (plan.validate_samples + 2))
+                val = w.call(
+                    {"cmd": "validate", "samples": plan.validate_samples},
+                    timeout=rep_timeout * (plan.validate_samples + 2),
+                )
                 store.save_validation(case["id"], v, val)
                 self._check_cancel()
 
@@ -699,12 +838,21 @@ class Runner:
         store.save_trial(trial, ms, core)
 
         # boundary detection on the MEDIAN rep per variant (a single noisy rep must not prune a case)
-        med = [statistics.median((m.get("init_wall") or 0) + (m.get("calc_wall") or 0)
-                                 for m in ms if m["variant"] == v and not m.get("error")) for v in plan.slots
-               if any(m["variant"] == v and not m.get("error") for m in ms)]  # all slots
+        med = [
+            statistics.median(
+                (m.get("init_wall") or 0) + (m.get("calc_wall") or 0)
+                for m in ms
+                if m["variant"] == v and not m.get("error")
+            )
+            for v in plan.slots
+            if any(m["variant"] == v and not m.get("error") for m in ms)
+        ]  # all slots
         if med and max(med) > plan.max_rep_seconds:
-            store.prune(case["id"], f"too_slow: median rep {max(med):.2f}s > {plan.max_rep_seconds}s "
-                                    "(measured, kept; dominating cases skipped)")
+            store.prune(
+                case["id"],
+                f"too_slow: median rep {max(med):.2f}s > {plan.max_rep_seconds}s "
+                "(measured, kept; dominating cases skipped)",
+            )
         self._set(last_trial=_trial_summary(case["id"], ms))
 
 
@@ -738,7 +886,11 @@ def _rep_orders(plan: Plan, case_id: str, pass_idx: int, rounds: int) -> list[tu
 def _trial_summary(case_id: str, ms: list[dict]) -> dict:
     out = {"case": case_id}
     for v in sorted({m["variant"] for m in ms}):
-        tot = [(m.get("init_wall") or 0) + (m.get("calc_wall") or 0) for m in ms if m["variant"] == v and not m.get("error")]
+        tot = [
+            (m.get("init_wall") or 0) + (m.get("calc_wall") or 0)
+            for m in ms
+            if m["variant"] == v and not m.get("error")
+        ]
         out[f"{v}_median_s"] = statistics.median(tot) if tot else None
     for v in ("branch", "control"):
         if out.get("main_median_s") and out.get(f"{v}_median_s"):
@@ -777,11 +929,17 @@ def list_campaigns() -> list[dict]:
             s = Store(db, read_only=True)  # never write to (or lock) a live campaign from a request thread
             try:
                 plan = s.get_meta("plan") or {}
-                out.append({"campaign": d.name, "plan": plan.get("plan", {}).get("name"),
-                            "aa": bool(plan.get("plan", {}).get("aa", False)),
-                            "baseline": plan.get("plan", {}).get("baseline", "main"),
-                            "candidate": plan_from_raw(plan).slot_envs["branch"] if plan else None,
-                            "created_at": s.get_meta("created_at"), **s.counts()})
+                out.append(
+                    {
+                        "campaign": d.name,
+                        "plan": plan.get("plan", {}).get("name"),
+                        "aa": bool(plan.get("plan", {}).get("aa", False)),
+                        "baseline": plan.get("plan", {}).get("baseline", "main"),
+                        "candidate": plan_from_raw(plan).slot_envs["branch"] if plan else None,
+                        "created_at": s.get_meta("created_at"),
+                        **s.counts(),
+                    }
+                )
             finally:
                 s.close()
     return out

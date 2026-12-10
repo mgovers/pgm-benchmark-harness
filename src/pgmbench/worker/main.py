@@ -87,13 +87,23 @@ def _calculate(model: PowerGridModel, case: dict, update: dict | None):
 
 
 def cmd_hello(_: dict) -> dict:
-    return {"pgm_version": pgm.__version__, "numpy_version": np.__version__, "pid": os.getpid(),
-            "python": sys.version.split()[0], "executable": sys.executable, "prefix": sys.prefix,
-            "pgm_file": pgm.__file__, "has_logger": Logger is not None, "platform": sys.platform,
-            "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
-            "cycles_unit": "tsc" if sys.platform == "win32" else "ns",
-            "worker_files": {f: gridgen.file_hash(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))
-                             for f in ("main.py", "gridgen.py")}}
+    return {
+        "pgm_version": pgm.__version__,
+        "numpy_version": np.__version__,
+        "pid": os.getpid(),
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+        "prefix": sys.prefix,
+        "pgm_file": pgm.__file__,
+        "has_logger": Logger is not None,
+        "platform": sys.platform,
+        "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+        "cycles_unit": "tsc" if sys.platform == "win32" else "ns",
+        "worker_files": {
+            f: gridgen.file_hash(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))
+            for f in ("main.py", "gridgen.py")
+        },
+    }
 
 
 def cmd_prepare(msg: dict) -> dict:
@@ -104,8 +114,9 @@ def cmd_prepare(msg: dict) -> dict:
     if gkey != S.grid_key:
         S.grid, S.grid_key = None, None
         gc.collect()
-        S.grid = gridgen.generate_input(case["topology"], case["n_nodes"], case["calc"], case["symmetric"],
-                                        case["seed"], load_scale=load_scale)
+        S.grid = gridgen.generate_input(
+            case["topology"], case["n_nodes"], case["calc"], case["symmetric"], case["seed"], load_scale=load_scale
+        )
         S.grid_key = gkey
     batch = case["batch"]
     S.update_data = None
@@ -136,6 +147,7 @@ if sys.platform == "win32":
         _k32.QueryProcessCycleTime(_hproc, ctypes.byref(_cyc))
         return _cyc.value
 else:
+
     def _cycles() -> int:
         """Linux (WSL): CPU time of this process in nanoseconds. Not comparable to Windows TSC cycles in
         absolute terms; the analysis estimates the rate per variant, so the scheduled fraction still works."""
@@ -168,8 +180,7 @@ def cmd_rep(msg: dict) -> dict:
             with Logger(LoggerType.benchmark) as log:
                 model, res["init_wall"], res["init_cycles"] = _timed(lambda: PowerGridModel(S.input_data))
                 if case["batch"] != "init":
-                    out, res["calc_wall"], res["calc_cycles"] = _timed(
-                        lambda: _calculate(model, case, S.update_data))
+                    out, res["calc_wall"], res["calc_cycles"] = _timed(lambda: _calculate(model, case, S.update_data))
                     del out
             parsed = _parse_benchmark_log(log.output)
             res["init_core"] = parsed.get(CORE_INIT)
@@ -257,8 +268,11 @@ def cmd_validate(msg: dict) -> dict:
         out["phases"] = parsed
         out["raw_log_head"] = raw[:2000] if raw else None
         u0 = _u(result, 0 if S.update_data is not None else None)
-        out["summary"] = {"u_pu_head": u0[:48].tolist(), "u_pu_mean": float(np.nanmean(u0)),
-                          "u_pu_min": float(np.nanmin(u0))}
+        out["summary"] = {
+            "u_pu_head": u0[:48].tolist(),
+            "u_pu_mean": float(np.nanmean(u0)),
+            "u_pu_min": float(np.nanmin(u0)),
+        }
         del result
         samples = []
         if S.update_data is not None:

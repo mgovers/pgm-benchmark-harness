@@ -20,7 +20,7 @@ def _default_host() -> str:
     if f.exists():
         try:
             return str(tomllib.loads(f.read_text(encoding="utf-8")).get("host", "127.0.0.1"))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
     return "127.0.0.1"
 
@@ -32,48 +32,76 @@ def main(argv: list[str] | None = None) -> None:
     p_build = sub.add_parser("build", help="build variants (configs/variants.toml): wheel + isolated env each")
     p_build.add_argument("names", nargs="*", help="variant names (default: main branch)")
     p_build.add_argument("--repo", type=Path, default=paths.DEFAULT_PGM_REPO)
-    p_build.add_argument("--define", action="append", default=[], metavar="NAME=REF[@TOOLCHAIN]",
-                         help="ad-hoc variant, e.g. old=1a2b3c4@msvc (toolchains: msvc, clang-cl, wsl-gcc, wsl-clang)")
+    p_build.add_argument(
+        "--define",
+        action="append",
+        default=[],
+        metavar="NAME=REF[@TOOLCHAIN]",
+        help="ad-hoc variant, e.g. old=1a2b3c4@msvc (toolchains: msvc, clang-cl, wsl-gcc, wsl-clang)",
+    )
     p_build.add_argument("--force", action="store_true", help="rebuild even if the commit did not change")
-    p_build.add_argument("--low-impact", action="store_true",
-                         help="Windows builds: idle priority, off the benchmark core (to build while a campaign "
-                              "runs; WSL builds cannot be kept off a host core and are refused)")
+    p_build.add_argument(
+        "--low-impact",
+        action="store_true",
+        help="Windows builds: idle priority, off the benchmark core (to build while a campaign "
+        "runs; WSL builds cannot be kept off a host core and are refused)",
+    )
     sub.add_parser("variants", help="list the configured variants and their build state")
 
     p_serve = sub.add_parser("serve", help="start the REST control server (and optionally a campaign)")
-    p_serve.add_argument("--host", default=_default_host(),
-                         help="listen address (default: env PGMBENCH_HOST, else `host` in results/server.toml, "
-                              "else 127.0.0.1); 0.0.0.0 = reachable from other devices, read-only for them")
+    p_serve.add_argument(
+        "--host",
+        default=_default_host(),
+        help="listen address (default: env PGMBENCH_HOST, else `host` in results/server.toml, "
+        "else 127.0.0.1); 0.0.0.0 = reachable from other devices, read-only for them",
+    )
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--start", metavar="CAMPAIGN", help="immediately start/resume this campaign")
-    p_serve.add_argument("--plan", default=None,
-                         help="plan name (configs/<plan>.toml): required to create a campaign, optional to resume")
+    p_serve.add_argument(
+        "--plan",
+        default=None,
+        help="plan name (configs/<plan>.toml): required to create a campaign, optional to resume",
+    )
     p_serve.add_argument("--stop-at", help="local wall-clock stop time for --start, e.g. 07:30")
-    p_serve.add_argument("--aa", action="store_true", default=None,
-                         help="new campaign as A/A control: the baseline build in both slots")
+    p_serve.add_argument(
+        "--aa", action="store_true", default=None, help="new campaign as A/A control: the baseline build in both slots"
+    )
     p_serve.add_argument("--baseline", help="new campaign: baseline variant (slot 'main'; default: main)")
     p_serve.add_argument("--candidate", help="new campaign: candidate variant (slot 'branch'; default: branch)")
     p_serve.add_argument("--exit-when-done", action="store_true", help="shut the server down when the run ends")
-    p_serve.add_argument("--until-pass", type=int, metavar="N",
-                         help="end this run after pass N (plan unchanged; resume later to continue)")
+    p_serve.add_argument(
+        "--until-pass",
+        type=int,
+        metavar="N",
+        help="end this run after pass N (plan unchanged; resume later to continue)",
+    )
 
     p_plan = sub.add_parser("plan", help="print the cases a plan expands to (dry run)")
     p_plan.add_argument("plan")
 
     p_rep = sub.add_parser("report", help="statistics + visual HTML report (safe to run while benchmarking)")
     p_rep.add_argument("campaign", nargs="+", help="campaign name(s)")
-    p_rep.add_argument("--metric", choices=["wall", "cycles", "core"], default="wall",
-                       help="wall: Python API call wall time (default); cycles: process CPU time (TSC reference "
-                            "cycles); core: C++ core time from PGM's benchmark logger (needs core_reps)")
+    p_rep.add_argument(
+        "--metric",
+        choices=["wall", "cycles", "core"],
+        default="wall",
+        help="wall: Python API call wall time (default); cycles: process CPU time (TSC reference "
+        "cycles); core: C++ core time from PGM's benchmark logger (needs core_reps)",
+    )
     p_rep.add_argument("--margin", type=float, default=0.02, help="equivalence margin (0.02 = +-2%%)")
     p_rep.add_argument("--keep-noisy", action="store_true", help="do not drop reps flagged as noisy")
     p_rep.add_argument("--watch", type=float, metavar="MIN", help="regenerate every MIN minutes until Ctrl+C")
-    p_rep.add_argument("--preliminary", action="store_true",
-                       help="descriptive report from 1 trial per case on (report-prelim*.html); per-case verdicts "
-                            "still need 3 trials")
+    p_rep.add_argument(
+        "--preliminary",
+        action="store_true",
+        help="descriptive report from 1 trial per case on (report-prelim*.html); per-case verdicts still need 3 trials",
+    )
 
-    p_ov = sub.add_parser("overview", help="combined overview of several campaigns (e.g. one per compiler), "
-                                           "linking to their reports: results/_overview/<name>.html")
+    p_ov = sub.add_parser(
+        "overview",
+        help="combined overview of several campaigns (e.g. one per compiler), "
+        "linking to their reports: results/_overview/<name>.html",
+    )
     p_ov.add_argument("campaign", nargs="+", help="campaign names, in display order")
     p_ov.add_argument("--name", default="overview", help="overview name (file name)")
     p_ov.add_argument("--metric", choices=["wall", "cycles", "core"], default="wall")
@@ -114,9 +142,18 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "serve":
         from pgmbench.server import serve
 
-        serve(args.host, args.port, start=args.start, plan=args.plan, stop_at=args.stop_at, aa=args.aa,
-              baseline=args.baseline, candidate=args.candidate,
-              exit_when_done=args.exit_when_done, until_pass=args.until_pass)
+        serve(
+            args.host,
+            args.port,
+            start=args.start,
+            plan=args.plan,
+            stop_at=args.stop_at,
+            aa=args.aa,
+            baseline=args.baseline,
+            candidate=args.candidate,
+            exit_when_done=args.exit_when_done,
+            until_pass=args.until_pass,
+        )
     elif args.command == "plan":
         from pgmbench.plan import describe_plan
 
@@ -124,8 +161,14 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "report":
         from pgmbench.analysis.cli import run_report
 
-        run_report(args.campaign, metric=args.metric, margin=args.margin, keep_noisy=args.keep_noisy,
-                   watch=args.watch, preliminary=args.preliminary)
+        run_report(
+            args.campaign,
+            metric=args.metric,
+            margin=args.margin,
+            keep_noisy=args.keep_noisy,
+            watch=args.watch,
+            preliminary=args.preliminary,
+        )
     elif args.command == "overview":
         from pgmbench import sysinfo
         from pgmbench.analysis.overview import build_overview

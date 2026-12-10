@@ -11,8 +11,7 @@ body{background:var(--bg);color:var(--fg)}a{color:var(--link)}
 #themebtn{position:fixed;top:8px;right:12px;z-index:10;font-size:12px;cursor:pointer}"""
 
 # in <head>: set the theme before the first paint (no light flash)
-THEME_HEAD = ("<script>document.documentElement.dataset.theme="
-              "localStorage.getItem('pgmbench-theme')||'dark'</script>")
+THEME_HEAD = "<script>document.documentElement.dataset.theme=localStorage.getItem('pgmbench-theme')||'dark'</script>"
 
 # end of <body>: the toggle, and plotly figures restyled to the theme (they are generated in light colours)
 THEME_BODY = r"""<button id=themebtn onclick="pgmTheme(document.documentElement.dataset.theme=='dark'?'light':'dark')">

@@ -40,8 +40,9 @@ def config_of(df: pd.DataFrame) -> pd.Series:
 def trend(tr: pd.DataFrame, ct: pd.DataFrame) -> pd.DataFrame:
     """Cluster-robust regression of trial log-ratios on log10(n) and log10(s) per configuration."""
     ok = ct[(ct["comparability"] == "comparable") & (ct["batch"] != "init")]
-    t = tr.merge(ok[["case_id", "calc", "method", "symmetric", "topology", "load_scale", "n_nodes", "scenarios"]],
-                 on="case_id")
+    t = tr.merge(
+        ok[["case_id", "calc", "method", "symmetric", "topology", "load_scale", "n_nodes", "scenarios"]], on="case_id"
+    )
     if t.empty:
         return pd.DataFrame()
     t["config"] = config_of(t)
@@ -78,7 +79,9 @@ def trend(tr: pd.DataFrame, ct: pd.DataFrame) -> pd.DataFrame:
             if nm == "intercept":
                 continue
             row[f"{nm}_pct"] = 100 * (np.exp(b) - 1)
-            row[f"{nm}_ci95"] = f"[{100 * (np.exp(b - tcrit * s_) - 1):+.2f}, {100 * (np.exp(b + tcrit * s_) - 1):+.2f}]"
+            row[f"{nm}_ci95"] = (
+                f"[{100 * (np.exp(b - tcrit * s_) - 1):+.2f}, {100 * (np.exp(b + tcrit * s_) - 1):+.2f}]"
+            )
         # fitted ratio at the largest measured work point
         i = int(np.argmax(g["n_nodes"].to_numpy(float) * g["scenarios"].clip(lower=1).to_numpy(float)))
         x0 = X[i]
@@ -130,8 +133,12 @@ def fit_all(reps: pd.DataFrame, ct: pd.DataFrame, column: str = "t") -> tuple[pd
         if len(res) < 2:
             continue
         measured = {(int(a), int(b)) for a, b in zip(g["n_nodes"], g["scenarios"])}
-        row = {"config": config, "points": res["main"][2], "rms_rel_err_main": res["main"][1],
-               "rms_rel_err_branch": res["branch"][1]}
+        row = {
+            "config": config,
+            "points": res["main"][2],
+            "rms_rel_err_main": res["main"][1],
+            "rms_rel_err_branch": res["branch"][1],
+        }
         for k, m in res["main"][0].items():
             b = res["branch"][0][k]
             row[f"{k}_ratio"] = b / m if min(m, b) > 1e-6 * max(m, b, 1e-300) and min(m, b) > 0 else np.nan

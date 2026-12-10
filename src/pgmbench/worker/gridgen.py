@@ -78,8 +78,7 @@ def file_hash(path: str) -> str:
         return hashlib.sha256(data).hexdigest()[:16]
 
 
-def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed: int,
-                   load_scale: float = 1.0) -> dict:
+def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed: int, load_scale: float = 1.0) -> dict:
     rng = np.random.default_rng([seed, n_nodes, ["radial", "light", "heavy"].index(topology)])
     frm, to = _topology(topology, n_nodes, rng)
     n_lines = len(frm)
@@ -150,15 +149,23 @@ def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed
     }
 
     if calc == "se":
+
         def noise(shape):
             return 1.0 + 0.01 * rng.standard_normal(shape)
 
         appliances = np.concatenate([sym_load["id"], asym_load["id"], source["id"]])
         n_sens = len(appliances)
-        term = np.concatenate([np.full(n_loads + n_asym, 4, dtype=np.int8), np.array([2], dtype=np.int8)])  # 4=load,2=source
-        p_sym = np.concatenate([sym_load["p_specified"], asym_load["p_specified"].sum(axis=1),
-                                # source: generator reference direction (positive = injected into the grid)
-                                [sym_load["p_specified"].sum() + asym_load["p_specified"].sum()]])
+        term = np.concatenate(
+            [np.full(n_loads + n_asym, 4, dtype=np.int8), np.array([2], dtype=np.int8)]
+        )  # 4=load,2=source
+        p_sym = np.concatenate(
+            [
+                sym_load["p_specified"],
+                asym_load["p_specified"].sum(axis=1),
+                # source: generator reference direction (positive = injected into the grid)
+                [sym_load["p_specified"].sum() + asym_load["p_specified"].sum()],
+            ]
+        )
         if symmetric:
             vs = initialize_array(DatasetType.input, ComponentType.sym_voltage_sensor, 1)
             vs["u_measured"] = U_RATED
@@ -173,9 +180,13 @@ def generate_input(topology: str, n_nodes: int, calc: str, symmetric: bool, seed
             # with magnitude-only voltage measurement, asym iterative_linear SE does not converge on this set
             vs["u_angle_measured"] = np.array([0.0, -2.0 * np.pi / 3.0, 2.0 * np.pi / 3.0])
             ps = initialize_array(DatasetType.input, ComponentType.asym_power_sensor, n_sens)
-            p3 = np.concatenate([np.repeat(sym_load["p_specified"][:, None] / 3.0, 3, axis=1),
-                                 asym_load["p_specified"],
-                                 np.full((1, 3), p_sym[-1] / 3.0)])
+            p3 = np.concatenate(
+                [
+                    np.repeat(sym_load["p_specified"][:, None] / 3.0, 3, axis=1),
+                    asym_load["p_specified"],
+                    np.full((1, 3), p_sym[-1] / 3.0),
+                ]
+            )
             ps["p_measured"] = p3 * noise((n_sens, 3))
             ps["q_measured"] = 0.3 * p3 * noise((n_sens, 3))
             ps["power_sigma"] = np.maximum(np.abs(p_sym) * 0.02, 1.0)
