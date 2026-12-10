@@ -11,6 +11,9 @@ Context: the branch replaces the fixed-size Eigen arrays behind `three_phase_ten
 calculations) by a custom implementation; the sparse LU solver still uses Eigen. Symmetric calculations
 should be unaffected (apart from the `asym_load` / `asym_gen` / `asym_*_sensor` input interfaces).
 
+**Disclaimer:** This project is mostly vibecoded. In its current form, it is a hobby project at best.
+No guarantees on quality, accuracy or portability are made.
+
 ## Quick start
 
 ```powershell
