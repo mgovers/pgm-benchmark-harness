@@ -12,7 +12,8 @@ calculations) by a custom implementation; the sparse LU solver still uses Eigen.
 should be unaffected (apart from the `asym_load` / `asym_gen` / `asym_*_sensor` input interfaces).
 
 **Disclaimer:** This project is mostly vibecoded. In its current form, it is a hobby project at best.
-No guarantees on quality, accuracy or portability are made.
+No guarantees on quality, accuracy, security or portability are made; see [SECURITY.md](SECURITY.md)
+before enabling network access.
 
 ## Quick start
 
@@ -54,6 +55,31 @@ The server prints:
 the stop time the running trial is cancelled and discarded; every completed trial stays valid. Resuming
 continues in the same pass where it left off, over the case list frozen when the campaign was created
 (editing the plan file later does not change an existing campaign).
+
+### Without a server (no port opened)
+
+Where nothing may listen on a port (policy, firewall, locked-down CI), run the campaign in the foreground instead.
+`pgmbench run` takes the same options as `serve --start` (`--plan`, `--stop-at`, `--aa`, `--baseline`,
+`--candidate`, `--until-pass`), writes the same database rows and session end reasons, and exits like
+`serve --start ... --exit-when-done` (2 if it cannot start, else 0; the end reason is in the `sessions` table):
+
+```powershell
+uv run pgmbench run full-gcc-1 --plan full --baseline main-gcc --candidate branch-gcc --until-pass 1
+uv run pgmbench status                  # all campaigns (= GET /campaigns); `status <campaign>`: passes, sessions, live state
+uv run pgmbench stop full-gcc-1         # graceful (= POST /stop); --immediate discards the current trial
+uv run pgmbench report full-gcc-1       # report / overview are CLI commands anyway; the HTML files open locally
+uv run pgmbench overview --name full    # refresh an existing overview with its stored campaign list
+```
+
+It prints a progress line on every state or pass change and every `--progress-every` seconds (default 60).
+Ctrl+C stops after the current trial, a second Ctrl+C stops now (trial discarded), a third exits without
+waiting. The workers run in their own process group / session, so Ctrl+C reaches only the controller. Both
+`run` and `serve` write `results/<campaign>/status.json` (the `/status` dict, atomically, every 10 s and at the end)
+and watch `results/<campaign>/STOP` (what `pgmbench stop` writes; content `graceful` or `immediate`, removed once
+handled). `results/STOP` keeps its meaning for chain scripts: do not start the next campaign. Workers talk to the
+controller over stdin/stdout pipes, reports are static HTML files: no socket anywhere. `examples/run-chain-offline.sh`
+is the breadth-first chain with `run` instead of `serve`. `PGMBENCH_RESULTS=<dir>` puts campaign data elsewhere
+(e.g. for a test run).
 
 Integrity checks on resume: a campaign refuses to continue if either wheel changed (sha256 of the wheel,
 not just the commit) or if the worker code (`worker/main.py`, `worker/gridgen.py`) changed, since either
@@ -138,7 +164,8 @@ uv run pgmbench serve --start full-gcc-1 --plan full --baseline main-gcc --candi
 
 A **variant** is `name -> (git ref, toolchain)`, defined in `configs/variants.toml` (or ad hoc with
 `--define name=ref@toolchain`). A campaign compares a **baseline** variant (slot `main`) with a **candidate**
-(slot `branch`); the defaults are the MSVC builds `main` and `branch`, so existing campaigns are unchanged.
+(slot `branch`); the defaults are the builds `main` and `branch` with the host's default toolchain (MSVC on
+Windows), so existing campaigns are unchanged.
 
 | toolchain | where | compiler | pinning / priority | `cycles` metric |
 |---|---|---|---|---|
@@ -146,8 +173,12 @@ A **variant** is `name -> (git ref, toolchain)`, defined in `configs/variants.to
 | `clang-cl` | Windows | VS LLVM clang-cl, MSVC headers/libs/linker | benchmark LP, HIGH | TSC reference cycles |
 | `wsl-gcc` | WSL2 (Ubuntu) | Homebrew gcc-16 / g++-16 | `taskset` to the same *virtual* CPU, normal priority | process CPU ns |
 | `wsl-clang` | WSL2 (Ubuntu) | Homebrew llvm clang / clang++ | as wsl-gcc | process CPU ns |
+| `gcc` | native Linux / macOS host | `gcc` / `g++` from PATH | Linux: benchmark CPU; macOS: not pinned. nice -10 if permitted | process CPU ns |
+| `clang` | native Linux / macOS host | `clang` / `clang++` from PATH (macOS: Apple clang, libc++) | as gcc | process CPU ns |
 
-Per variant, `cc = "..."` / `cxx = "..."` (absolute WSL paths) override the WSL compiler. The build checks CMake's
+The first four are built from a Windows host, `gcc` / `clang` on a Linux or macOS host itself (see
+[Platforms](#platforms)). Per variant, `cc = "..."` / `cxx = "..."` (absolute WSL paths, or names/paths on PATH for
+the native toolchains) override the compiler. The build checks CMake's
 own *CXX compiler identification* (and, in WSL, the compiler path) in the log, for every toolchain. All envs get
 the numpy release pinned as `numpy = "..."` in `variants.toml`.
 
@@ -174,7 +205,39 @@ campaign. Every variant env uses the numpy version of `envs/main`. Remarks:
 * `build` refuses to replace a variant env that a running campaign uses (`results/.active.json`).
 * Worker-code changes that provably do not change the measurement can be whitelisted in
   `runner.EQUIVALENT_HARNESS` so older campaigns stay resumable (used once: the WSL additions).
-* A/A control (`--aa`) is supported for Windows baselines (`<baseline>-aa` env).
+* A/A control (`--aa`) is supported for Windows and native Linux/macOS baselines (`<baseline>-aa` env), not for WSL.
+
+### Platforms
+
+The orchestrator runs on Windows (the reference setup, including WSL workers launched via `wsl.exe`), on Linux,
+inside WSL on its own (it is then simply Linux: no `wsl.exe`, PowerShell or MSVC), and on macOS. The host is
+detected in one place (`paths.HOST`); variants of another host's toolchains are listed by `pgmbench variants` but
+refused by `build`. `main` / `branch` use the host's default toolchain: `msvc` on Windows, `gcc` on Linux, `clang`
+on macOS; `main-native-gcc` / `main-native-clang` (and `branch-...`) pick one explicitly.
+
+```bash
+# Linux / WSL on its own / macOS: needs git, uv and a C++ compiler (scikit-build-core fetches CMake / Ninja and
+# pgm-build-deps the C++ libraries, as in the WSL builds)
+uv run pgmbench build --repo ../power-grid-model                 # main + branch with the host default
+uv run pgmbench build main-native-clang branch-native-clang --repo ../power-grid-model
+uv run pgmbench serve --start linux-1 --plan smoke --exit-when-done
+```
+
+* **Linux** (also WSL on its own): workers are pinned with `sched_setaffinity` to one logical CPU (not CPU 0, the
+  middle of the range; SMT siblings and E-cores are not detected). Raising worker priority (nice -10) needs root or
+  `CAP_SYS_NICE`; otherwise a warning is printed and workers run at the inherited nice value (recorded as
+  `priority` in the placement). The controller is not niced (workers would inherit it). Inside WSL the
+  Hyper-V caveats above apply. A Homebrew compiler with its own libstdc++ needs `runtime_lib = "<lib dir>"` per
+  variant (passed as `LD_LIBRARY_PATH` to the build check and the workers).
+* **macOS** (Apple clang + libc++, arm64 or x86_64): there is no CPU affinity API, so workers are **not pinned**
+  (`bench_cpu` is empty, the session's host info says `cpu_pinning: false`, and a warning is printed); priority as
+  on Linux. On Apple silicon the scheduler may move a worker between performance and efficiency cores, so expect
+  more noise; the paired, interleaved design still keeps it noise rather than bias. `gcc` / `g++` on macOS are
+  Apple clang: a GCC variant needs e.g. `cc = "gcc-15", cxx = "g++-15"` (Homebrew), otherwise the build stops
+  because CMake reports `AppleClang`.
+* The `cycles` metric is process CPU time in ns on Linux and macOS (TSC reference cycles only on Windows); the noise
+  screen works natively (CPU time stops while the process is descheduled), unlike in WSL launched from Windows.
+* Untested so far: macOS (to be benchmarked on a real device), and the `clang` toolchain on Linux.
 
 ## What is measured
 
@@ -294,6 +357,7 @@ src/pgmbench/
   runner.py       orchestrator thread: workers, trials, validation, stop/resume
   store.py        SQLite schema
   server.py       FastAPI REST control + progress page
+  headless.py     `pgmbench run / status / stop`: port-free control (status.json, STOP file, Ctrl+C)
   sysinfo.py      P-core detection, pinning/priority, stop-time parsing
   worker/main.py  runs inside a variant venv (numpy + power_grid_model only)
   worker/gridgen.py  deterministic grid / update generator

@@ -37,15 +37,17 @@ import queue
 import random
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import uuid
 import zlib
 from pathlib import Path
+from typing import Any
 
 import psutil
 
-from pgmbench import paths, sysinfo
+from pgmbench import paths, repro, sysinfo
 from pgmbench.build import (
     ACTIVE_FILE,
     aa_env_name,
@@ -78,7 +80,15 @@ class Cancelled(RuntimeError):
 # campaigns can still be resumed apples-to-apples: current hash -> accepted older hashes.
 #   main.py f0cecfa8ba12ae8f -> current: only added the non-Windows _cycles() branch and extra hello fields
 #   (platform, affinity, cycles_unit); the Windows input generation and timing path are unchanged.
-EQUIVALENT_HARNESS: dict[str, dict[str, set[str]]] = {"main.py": {"374e88d49eaa66b9": {"f0cecfa8ba12ae8f"}}}
+# current hash -> earlier hashes of the same file whose differences were reviewed as behaviour-neutral
+# (374e88d4: comment-only; 32ef858a / 41a5030d: ruff format, SPDX headers, unused variable, int(len()) -> len())
+EQUIVALENT_HARNESS: dict[str, dict[str, set[str]]] = {
+    "main.py": {
+        "374e88d49eaa66b9": {"f0cecfa8ba12ae8f"},
+        "32ef858ab8881c54": {"374e88d49eaa66b9", "f0cecfa8ba12ae8f"},
+    },
+    "gridgen.py": {"41a5030dff28010c": {"15dc268b4b9ce276"}},
+}
 
 
 def harness_equivalent(stored: dict | None, current: dict) -> bool:
@@ -100,6 +110,13 @@ def harness_fingerprint() -> dict:
     return out
 
 
+# Popen options that put a worker in its own process group (Windows) / session (POSIX), out of reach of the
+# console's Ctrl+C: `pgmbench run` turns the first Ctrl+C into a graceful stop, which needs the workers alive.
+_OWN_PROCESS_GROUP: dict = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
+)
+
+
 def _worker_env() -> dict:
     """Environment without PYTHON* variables, so e.g. a PYTHONPATH cannot make a worker import the other
     variant's power_grid_model."""
@@ -110,9 +127,11 @@ class Worker:
     """One benchmark process. Windows variants: the env's python.exe, pinned to ``bench_cpu`` at HIGH
     priority. WSL variants: ``wsl.exe --exec taskset -c <cpu> <env>/bin/python`` inside the WSL VM, pinned to
     that *virtual* CPU (Hyper-V may run a vCPU on any host core) at normal priority. ``self.pid`` is a Linux
-    pid for WSL workers and must never be passed to psutil (it would address an unrelated Windows process)."""
+    pid for WSL workers and must never be passed to psutil (it would address an unrelated Windows process).
+    Native Linux / macOS variants: like Windows, the env's bin/python (pinned where the OS can; priority best
+    effort, see sysinfo)."""
 
-    def __init__(self, variant: str, bench_cpu: int | None, env: str | None = None):
+    def __init__(self, variant: str, bench_cpu: int | None, env: str | None = None, own_group: bool = False):
         self.variant = variant  # measurement slot (main / branch)
         self.env = env or variant  # build whose venv runs in this slot (A/A: the baseline in both)
         self.bench_cpu = bench_cpu
@@ -141,6 +160,9 @@ class Worker:
             ]
         else:
             cmd = [str(paths.env_python(self.env)), "-u", "-I", str(paths.WORKER_MAIN)]
+        proc_env = _worker_env()
+        if not self.wsl and self.info.get("ld_library_path"):  # native build with a non-system compiler runtime
+            proc_env["LD_LIBRARY_PATH"] = self.info["ld_library_path"]
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -149,7 +171,8 @@ class Worker:
             text=True,
             bufsize=1,
             cwd=str(paths.ROOT),
-            env=_worker_env(),
+            env=proc_env,
+            **(_OWN_PROCESS_GROUP if own_group else {}),
         )
         self.q: queue.Queue = queue.Queue()
         self.stderr_tail: list[str] = []
@@ -203,10 +226,11 @@ class Worker:
         return h
 
     def call(self, msg: dict, timeout: float | None = None) -> dict:
+        assert self.proc.stdin is not None  # spawned with stdin=PIPE
         try:
             self.proc.stdin.write(json.dumps(msg) + "\n")
             self.proc.stdin.flush()
-        except OSError as e:
+        except (OSError, ValueError) as e:  # ValueError: stdin already closed by kill()
             raise WorkerDied(f"{self.variant} worker not accepting input: {e}") from e
         try:
             r = self.q.get(timeout=timeout)
@@ -236,6 +260,7 @@ class Worker:
                     ],
                     capture_output=True,
                     timeout=30,
+                    check=False,
                 )
             except OSError, subprocess.TimeoutExpired:
                 pass
@@ -258,7 +283,7 @@ class Worker:
     def close(self):
         try:
             self.call({"cmd": "exit"}, timeout=5)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
         self.kill()
 
@@ -266,7 +291,7 @@ class Worker:
 class Runner:
     """Runs one campaign in a background thread; controlled through start/stop and observed via status()."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.lock = threading.Lock()
         self.start_lock = threading.Lock()
         self.thread: threading.Thread | None = None
@@ -276,6 +301,7 @@ class Runner:
         self._token = 0  # identifies the current run (stale watchdogs must not act on a newer run)
         self._harness: dict | None = None  # worker-code hashes at the start of the current run
         self.until_pass: int | None = None  # run limit (passes), not part of the frozen plan
+        self.isolate_workers = False  # True: workers ignore the console's Ctrl+C (the caller handles it)
 
     # ------------------------------------------------------------------ control
     def status(self) -> dict:
@@ -426,6 +452,7 @@ class Runner:
                 store.set_meta("harness", harness)
                 store.set_meta("schema_version", SCHEMA_VERSION)
                 store.set_meta("created_at", now())
+                store.set_meta("repro", repro.campaign_record(builds))  # report-only: machine, tools, git
                 store.insert_cases(cases)  # frozen case list
             else:
                 plan = plan_from_raw(stored_plan)
@@ -470,7 +497,7 @@ class Runner:
             self.workers = {}
             try:
                 store.close()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110
                 pass
 
     def _spawn(self, bench_cpu, slot_envs: dict[str, str], attempts: int = 3) -> dict:
@@ -481,7 +508,7 @@ class Runner:
                 w.kill()
             self.workers = {}
             try:
-                self.workers = {v: Worker(v, bench_cpu, env) for v, env in slot_envs.items()}
+                self.workers = {v: Worker(v, bench_cpu, env, self.isolate_workers) for v, env in slot_envs.items()}
                 hello = {v: w.hello() for v, w in self.workers.items()}
                 current = harness_fingerprint()  # also on every respawn: the code on disk may have changed
                 if any(h["worker_files"] != current for h in hello.values()) or any(
@@ -521,6 +548,8 @@ class Runner:
 
     def _run(self, campaign, store: Store, plan: Plan, cases: list[dict], stop_dt, token):
         bench_cpu, others = sysinfo.pick_benchmark_cpu()
+        if bench_cpu is None:
+            print("WARNING: this OS cannot pin processes to a CPU; workers run unpinned (cpu_pinning: false)")
         sysinfo.place_controller(others)
         host = sysinfo.host_info()
         session = store.start_session(stop_dt.isoformat() if stop_dt else None, host, bench_cpu)
@@ -529,6 +558,9 @@ class Runner:
         _write_active(plan.slot_envs)
         try:
             hello = self._spawn(bench_cpu, plan.slot_envs)
+            if store.get_meta("repro") is not None and store.get_meta("runtime") is None:  # new campaigns only
+                runtime_keys = ("python", "numpy_version", "pgm_version", "platform")
+                store.set_meta("runtime", {v: {k: h.get(k) for k in runtime_keys} for v, h in hello.items()})
             self._set(
                 state="running",
                 campaign=campaign,
@@ -567,6 +599,7 @@ class Runner:
         done = store.done_keys()
         crashes: dict[str, int] = store.crash_counts()  # persisted: survives resume
         limit = self.until_pass  # run limit: base passes 1..limit only (pass_idx < limit)
+        last: int | None
         if limit is not None and (plan.unlimited or limit <= plan.passes):  # = passes: stop before adaptive
             last = limit
         else:
@@ -881,14 +914,14 @@ def _rep_orders(plan: Plan, case_id: str, pass_idx: int, rounds: int) -> list[tu
         raise ValueError("order 'abba' supports two slots only; use order = 'random' with control = true")
     first = VARIANTS[(zlib.crc32(f"{plan.seed}-{case_id}".encode()) + pass_idx) % 2]
     second = VARIANTS[1] if first == VARIANTS[0] else VARIANTS[0]
-    warm = [(first, second)] * plan.warmup
-    timed = [((first, second) if r % 2 == 0 else (second, first)) for r in range(plan.reps)]
-    core = [((first, second) if r % 2 == 0 else (second, first)) for r in range(plan.core_reps)]
+    warm: list[tuple[str, ...]] = [(first, second)] * plan.warmup
+    timed: list[tuple[str, ...]] = [((first, second) if r % 2 == 0 else (second, first)) for r in range(plan.reps)]
+    core: list[tuple[str, ...]] = [((first, second) if r % 2 == 0 else (second, first)) for r in range(plan.core_reps)]
     return warm + timed + core
 
 
 def _trial_summary(case_id: str, ms: list[dict]) -> dict:
-    out = {"case": case_id}
+    out: dict[str, Any] = {"case": case_id}
     for v in sorted({m["variant"] for m in ms}):
         tot = [
             (m.get("init_wall") or 0) + (m.get("calc_wall") or 0)
@@ -924,7 +957,7 @@ def busy_check(plan: Plan) -> None:
 
 
 def list_campaigns() -> list[dict]:
-    out = []
+    out: list[dict] = []
     if not paths.RESULTS.exists():
         return out
     for d in sorted(paths.RESULTS.iterdir()):

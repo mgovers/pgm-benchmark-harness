@@ -3,10 +3,16 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # Build variants: name -> git ref in the PGM repository + toolchain.
+# From a Windows host:
 #   msvc       Windows, MSVC (production configuration)
 #   clang-cl   Windows, clang-cl from the Visual Studio LLVM component (MSVC headers, libraries, linker)
 #   wsl-gcc    Linux in WSL2 (Homebrew gcc 16), built and installed in ~/pgmbench inside WSL
 #   wsl-clang  Linux in WSL2 (Homebrew llvm clang)
+# On a Linux host (also a Linux inside WSL used on its own) or a macOS host:
+#   gcc        gcc / g++ from PATH (macOS: gcc is Apple clang; set cc/cxx to e.g. Homebrew gcc-15 / g++-15)
+#   clang      clang / clang++ from PATH (macOS: Apple clang + libc++)
+# Without a toolchain a variant uses the host's default: msvc on Windows, gcc on Linux, clang on macOS.
+# Variants of another host's toolchains are listed by `pgmbench variants` but cannot be built here.
 # "HEAD" is whatever is checked out in the PGM repository at build time; any commit sha / branch / tag works.
 #
 # Build:    uv run pgmbench build main-gcc branch-gcc          (no names = main + branch)
@@ -19,8 +25,8 @@ numpy = "2.5.5"
 # WSL compilers default to Homebrew (Linuxbrew): gcc-16 / g++-16 and llvm clang / clang++; override per variant
 # with cc = "...", cxx = "..." (absolute paths inside WSL).
 [variants]
-main = { ref = "main", toolchain = "msvc" }
-branch = { ref = "HEAD", toolchain = "msvc" }
+main = { ref = "main" }  # host default toolchain: msvc on Windows, gcc on Linux, clang on macOS
+branch = { ref = "HEAD" }
 main-clangcl = { ref = "main", toolchain = "clang-cl" }
 branch-clangcl = { ref = "HEAD", toolchain = "clang-cl" }
 main-gcc = { ref = "main", toolchain = "wsl-gcc" }
@@ -29,3 +35,8 @@ main-clang = { ref = "main", toolchain = "wsl-clang" }
 branch-clang = { ref = "HEAD", toolchain = "wsl-clang" }
 main-sysgcc = { ref = "main", toolchain = "wsl-gcc", cc = "/usr/bin/gcc", cxx = "/usr/bin/g++", runtime_lib = "" }  # control: Ubuntu gcc 15, dynamic C++ runtime
 main-clang-b = { ref = "main", toolchain = "wsl-clang" }  # second, independent build of main-clang: WSL A/A control
+# native Linux / macOS hosts (main / branch above already use the host default)
+main-native-gcc = { ref = "main", toolchain = "gcc" }
+branch-native-gcc = { ref = "HEAD", toolchain = "gcc" }
+main-native-clang = { ref = "main", toolchain = "clang" }
+branch-native-clang = { ref = "HEAD", toolchain = "clang" }

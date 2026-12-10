@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import json
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,7 @@ import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.subplots import make_subplots
 
-from pgmbench import paths
+from pgmbench import paths, repro
 from pgmbench.analysis import scaling, stats
 from pgmbench.analysis.load import Campaign, batch_order, load, topology_key
 from pgmbench.theme import THEME_BODY, THEME_CSS, THEME_HEAD
@@ -817,6 +818,93 @@ def significance_section(camp: Campaign, ct: pd.DataFrame, dims: pd.DataFrame, s
     return "".join(out)
 
 
+# ------------------------------------------------------------------ reproducibility
+# rows of the compact (summary) tables; the details page shows every field
+REPRO_SUMMARY_SLOT = (
+    "env [toolchain]",
+    "PGM ref",
+    "PGM commit",
+    "source state",
+    "compiler",
+    "build type / generator",
+    "wheel sha256",
+    "PGM version",
+    "Python",
+    "numpy",
+)
+REPRO_SUMMARY_MACHINE = (
+    "hostname",
+    "OS",
+    "OS version",
+    "WSL",
+    "CPU",
+    "cores / threads",
+    "max clock (OS-reported; base clock on Windows)",
+    "RAM",
+    "harness commit",
+    "WARNING",
+)
+
+
+def _repro_cell(value: str | None, note: str, short: bool = False) -> str:
+    if value is None:
+        cell = "<i style='color:var(--muted)'>unknown (not recorded)</i>"
+    elif value == "":
+        cell = "<i style='color:var(--muted)'>(empty)</i>"
+    else:
+        cell = html.escape(value[:12] + "…" if short and len(value) == 64 else value)  # sha256 in the summary
+    if note:
+        cell += f"<br><span class=small>{html.escape(note)}</span>"
+    return cell
+
+
+def _repro_tables(camp: Campaign, full: bool) -> str:
+    builds = camp.meta.get("builds", {})
+    role = {"main": "baseline", "branch": "candidate", "control": "control (baseline, own process)"}
+    slots = {slot: repro.describe_slot(camp.meta, slot) for slot in builds}
+    left = "style='text-align:left;vertical-align:top'"
+    rows = []
+    for i, (lab, _, _) in enumerate(next(iter(slots.values()), [])):  # every slot has the same labels
+        if not full and lab not in REPRO_SUMMARY_SLOT:
+            continue
+        cells = "".join(
+            f"<td {left}>{_repro_cell(fields[i][1], fields[i][2], short=not full)}</td>" for fields in slots.values()
+        )
+        rows.append(f"<tr><th {left}>{html.escape(lab)}</th>{cells}</tr>")
+    head = "".join(f"<th {left}>{html.escape(s)}: {role.get(s, s)}</th>" for s in slots)
+    out = f"<table class=tbl><thead><tr><th></th>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    machine = [f for f in repro.describe_machine(camp.meta, camp.sessions) if full or f[0] in REPRO_SUMMARY_MACHINE]
+    out += "<h3>Machine and harness</h3><table class=tbl><tbody>" + "".join(
+        f"<tr><th {left}>{html.escape(lab)}</th><td {left}>{_repro_cell(v, note)}</td></tr>" for lab, v, note in machine
+    )
+    return out + "</tbody></table>"
+
+
+def reproducibility_section(camp: Campaign, details_name: str) -> str:
+    return (
+        "<h2>Reproducibility</h2>"
+        + _repro_tables(camp, full=False)
+        + "<p class=small>Recorded at build / campaign start where available; older campaigns show what can be "
+        "derived and verified (a build log counts only if its wheel hash matches the campaign's wheel), the rest "
+        f'as unknown. Compiler paths, C++ flags, build tools and per-session hosts: <a href="{details_name}">details '
+        "page</a>.</p>"
+    )
+
+
+def reproducibility_details(camp: Campaign) -> str:
+    hosts = camp.sessions[["session_id", "started_at", "bench_cpu", "host"]] if len(camp.sessions) else None
+    raw = {k: camp.meta.get(k) for k in ("builds", "build_key", "harness", "repro", "runtime") if k in camp.meta}
+    return (
+        "<h2>Reproducibility</h2>"
+        + _repro_tables(camp, full=True)
+        + "<h3>Host per session</h3>"
+        + _table(hosts)
+        + "<details><summary>raw campaign metadata</summary><pre style='white-space:pre-wrap;font-size:12px'>"
+        + html.escape(json.dumps(raw, indent=2))
+        + "</pre></details>"
+    )
+
+
 # ------------------------------------------------------------------ report
 def report_stem(metric: str, preliminary: bool) -> str:
     return "report" + ("" if metric == "wall" else f"-{metric}") + ("-prelim" if preliminary else "")
@@ -883,8 +971,8 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     details = out.with_name(out.stem + "-details.html")
     builds = camp.meta.get("builds", {})
     btxt = " &middot; ".join(
-        f"{v}{' = <b>' + html.escape(b['env']) + '</b>' if b.get('env') and b.get('env') != v else ''} "
-        f"[{html.escape(b.get('toolchain', 'msvc'))}]: <code>{b.get('sha', '')[:10]}</code> "
+        f"{html.escape(v)}{' = <b>' + html.escape(b['env']) + '</b>' if b.get('env') and b.get('env') != v else ''} "
+        f"[{html.escape(b.get('toolchain', 'msvc'))}]: <code>{html.escape(b.get('sha', '')[:10])}</code> "
         f"{html.escape(b.get('subject', ''))}"
         for v, b in builds.items()
     )
@@ -909,7 +997,7 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     }
     parts.append(
         "<p class=small>Slots: "
-        + " &middot; ".join(f"<b>{v}</b> = {role.get(v, v)}" for v in builds)
+        + " &middot; ".join(f"<b>{html.escape(v)}</b> = {html.escape(role.get(v, v))}" for v in builds)
         + f" &middot; rep order within a trial: <b>{order}</b>"
         + (
             " (independent random permutation of the slots per round)"
@@ -1202,6 +1290,8 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     det.append(_table(errs))
     det.append(_table(camp.pruned))
     det.append("<h2>Sessions</h2>" + _table(camp.sessions.drop(columns=["host"], errors="ignore")))
+    parts.append(reproducibility_section(camp, details.name))
+    det.append(reproducibility_details(camp))
 
     title = f"pgmbench {html.escape(campaign)}"
     _write_html(out, title, parts)

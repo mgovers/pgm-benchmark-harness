@@ -14,3 +14,14 @@ envs/
 cache/
 # campaign databases (large, binary); export summaries instead
 results/
+
+# local tool state and test/coverage output
+.claude/worktrees/
+.claude/settings.local.json
+.pytest_cache/
+.coverage
+python_cov_html/
+python_coverage.xml
+
+# private notes (e.g. the detailed security review); never published
+private/

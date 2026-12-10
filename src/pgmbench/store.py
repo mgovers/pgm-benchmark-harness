@@ -144,6 +144,7 @@ class Store:
             "INSERT INTO sessions (started_at, stop_at, host, bench_cpu) VALUES (?,?,?,?)",
             (now(), stop_at, json.dumps(host), bench_cpu),
         )
+        assert cur.lastrowid is not None  # always set after an INSERT
         return cur.lastrowid
 
     def end_session(self, session_id: int, reason: str) -> None:

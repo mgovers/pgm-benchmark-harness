@@ -29,6 +29,27 @@ def _default_host() -> str:
     return "127.0.0.1"
 
 
+def _campaign_options(p: argparse.ArgumentParser) -> None:
+    """Options to create / resume a campaign, shared by `serve --start` and `run`."""
+    p.add_argument(
+        "--plan",
+        default=None,
+        help="plan name (configs/<plan>.toml): required to create a campaign, optional to resume",
+    )
+    p.add_argument("--stop-at", help="local wall-clock stop time, e.g. 07:30")
+    p.add_argument(
+        "--aa", action="store_true", default=None, help="new campaign as A/A control: the baseline build in both slots"
+    )
+    p.add_argument("--baseline", help="new campaign: baseline variant (slot 'main'; default: main)")
+    p.add_argument("--candidate", help="new campaign: candidate variant (slot 'branch'; default: branch)")
+    p.add_argument(
+        "--until-pass",
+        type=int,
+        metavar="N",
+        help="end this run after pass N (plan unchanged; resume later to continue)",
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="pgmbench", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -41,13 +62,14 @@ def main(argv: list[str] | None = None) -> None:
         action="append",
         default=[],
         metavar="NAME=REF[@TOOLCHAIN]",
-        help="ad-hoc variant, e.g. old=1a2b3c4@msvc (toolchains: msvc, clang-cl, wsl-gcc, wsl-clang)",
+        help="ad-hoc variant, e.g. old=1a2b3c4@msvc (toolchains: Windows host msvc, clang-cl, wsl-gcc, "
+        "wsl-clang; Linux/macOS host gcc, clang; default: the host's production-like one)",
     )
     p_build.add_argument("--force", action="store_true", help="rebuild even if the commit did not change")
     p_build.add_argument(
         "--low-impact",
         action="store_true",
-        help="Windows builds: idle priority, off the benchmark core (to build while a campaign "
+        help="idle priority, off the benchmark core where the OS can pin (to build while a campaign "
         "runs; WSL builds cannot be kept off a host core and are refused)",
     )
     sub.add_parser("variants", help="list the configured variants and their build state")
@@ -61,24 +83,29 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--start", metavar="CAMPAIGN", help="immediately start/resume this campaign")
-    p_serve.add_argument(
-        "--plan",
-        default=None,
-        help="plan name (configs/<plan>.toml): required to create a campaign, optional to resume",
-    )
-    p_serve.add_argument("--stop-at", help="local wall-clock stop time for --start, e.g. 07:30")
-    p_serve.add_argument(
-        "--aa", action="store_true", default=None, help="new campaign as A/A control: the baseline build in both slots"
-    )
-    p_serve.add_argument("--baseline", help="new campaign: baseline variant (slot 'main'; default: main)")
-    p_serve.add_argument("--candidate", help="new campaign: candidate variant (slot 'branch'; default: branch)")
+    _campaign_options(p_serve)
     p_serve.add_argument("--exit-when-done", action="store_true", help="shut the server down when the run ends")
-    p_serve.add_argument(
-        "--until-pass",
-        type=int,
-        metavar="N",
-        help="end this run after pass N (plan unchanged; resume later to continue)",
+
+    p_run = sub.add_parser(
+        "run",
+        help="run a campaign in the foreground without a server (no port opened): "
+        "like `serve --start CAMPAIGN --exit-when-done`",
     )
+    p_run.add_argument("campaign", help="campaign to create or resume (results/<campaign>/)")
+    _campaign_options(p_run)
+    p_run.add_argument(
+        "--progress-every", type=float, default=60.0, metavar="S", help="progress line interval in seconds"
+    )
+
+    p_status = sub.add_parser("status", help="campaign progress from the database (no server needed)")
+    p_status.add_argument("campaign", nargs="?", help="campaign name (default: list all campaigns)")
+    p_status.add_argument("--json", action="store_true", help="machine-readable output")
+
+    p_stop = sub.add_parser(
+        "stop", help="stop a running campaign via results/<campaign>/STOP (`run` and `serve` watch it)"
+    )
+    p_stop.add_argument("campaign")
+    p_stop.add_argument("--immediate", action="store_true", help="cancel and discard the current trial")
 
     p_plan = sub.add_parser("plan", help="print the cases a plan expands to (dry run)")
     p_plan.add_argument("plan")
@@ -106,7 +133,9 @@ def main(argv: list[str] | None = None) -> None:
         help="combined overview of several campaigns (e.g. one per compiler), "
         "linking to their reports: results/_overview/<name>.html",
     )
-    p_ov.add_argument("campaign", nargs="+", help="campaign names, in display order")
+    p_ov.add_argument(
+        "campaign", nargs="*", help="campaign names, in display order (default: the existing overview's list)"
+    )
     p_ov.add_argument("--name", default="overview", help="overview name (file name)")
     p_ov.add_argument("--metric", choices=["wall", "cycles", "core"], default="wall")
     p_ov.add_argument("--margin", type=float, default=0.02, help="equivalence margin (0.02 = +-2%%)")
@@ -134,15 +163,15 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "variants":
         import json as _json
 
-        from pgmbench.build import load_variants
+        from pgmbench.build import HOST_TOOLCHAINS, load_variants
 
         for n, v in load_variants().items():
             p = paths.build_info_path(n)
-            st = "not built"
+            st = "not built" if v["toolchain"] in HOST_TOOLCHAINS else f"not buildable on this {paths.HOST} host"
             if p.exists():
                 b = _json.loads(p.read_text())
                 st = f"built {b.get('sha', '?')[:10]} {b.get('compiler') or b.get('msvc', '')}"
-            print(f"{n:16} {v['ref']:12} {v['toolchain']:10} {st}")
+            print(f"{n:20} {v['ref']:12} {v['toolchain']:10} {st}")
     elif args.command == "serve":
         from pgmbench.server import serve
 
@@ -158,6 +187,29 @@ def main(argv: list[str] | None = None) -> None:
             exit_when_done=args.exit_when_done,
             until_pass=args.until_pass,
         )
+    elif args.command == "run":
+        from pgmbench.headless import run
+
+        raise SystemExit(
+            run(
+                args.campaign,
+                plan=args.plan,
+                stop_at=args.stop_at,
+                aa=args.aa,
+                baseline=args.baseline,
+                candidate=args.candidate,
+                until_pass=args.until_pass,
+                progress_every=args.progress_every,
+            )
+        )
+    elif args.command == "status":
+        from pgmbench.headless import show_status
+
+        raise SystemExit(show_status(args.campaign, args.json))
+    elif args.command == "stop":
+        from pgmbench.headless import stop_command
+
+        raise SystemExit(stop_command(args.campaign, args.immediate))
     elif args.command == "plan":
         from pgmbench.plan import describe_plan
 
@@ -178,9 +230,19 @@ def main(argv: list[str] | None = None) -> None:
         from pgmbench.analysis.overview import build_overview
         from pgmbench.analysis.stats import Settings
 
+        camps = args.campaign
+        if not camps:  # refresh: reuse the overview's stored campaign list (as POST /overview/<name>/refresh)
+            import json as _json
+
+            defs = paths.RESULTS / "_overview"
+            try:
+                camps = _json.loads((defs / f"{args.name}.json").read_text(encoding="utf-8"))["campaigns"]
+            except OSError, ValueError, KeyError:
+                existing = ", ".join(sorted(f.stem for f in defs.glob("*.json"))) or "none"
+                parser.error(f"no overview {args.name!r} yet: give its campaigns (existing overviews: {existing})")
         _, others = sysinfo.pick_benchmark_cpu()  # off the benchmark core, below normal priority
         sysinfo.place_controller(others)
-        out = build_overview(args.campaign, Settings(metric=args.metric, margin=args.margin), args.name)
+        out = build_overview(camps, Settings(metric=args.metric, margin=args.margin), args.name)
         print(f"overview: {out}  -> also served at http://127.0.0.1:8765/report/_overview/{out.name}")
 
 

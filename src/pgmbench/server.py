@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import psutil
 import uvicorn
@@ -32,6 +35,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field
 
 from pgmbench import paths, sysinfo
+from pgmbench.headless import Monitor, describe_start, start_campaign
 from pgmbench.plan import expand, load_plan
 from pgmbench.runner import Runner, list_campaigns
 from pgmbench.theme import THEME_BODY, THEME_CSS, THEME_HEAD
@@ -46,6 +50,48 @@ app = FastAPI(
 _exit_when_done = False
 
 _LOCAL = {"127.0.0.1", "::1", "localhost", "testclient"}
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+# campaign / plan / overview names: one plain path component (no separators, drive letters, UNC prefixes, '..'
+# or a leading '-' that the report CLI would parse as an option)
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _check_name(name: str, what: str = "campaign", dots: bool = True) -> str:
+    if not re.fullmatch(_NAME_RE if dots else r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or ".." in name:
+        raise HTTPException(422, f"invalid {what} name {name!r} (letters, digits, - _{' .' if dots else ''})")
+    return name
+
+
+def _host_allowed(host_header: str) -> bool:
+    """DNS-rebinding guard: a web page on evil.example whose DNS name is re-pointed to 127.0.0.1 reaches this
+    server same-origin, with ``Host: evil.example``. Accept only IP literals, localhost, this machine's own
+    name (also as ``<name>.<domain>``) and the names in env PGMBENCH_ALLOWED_HOSTS (comma-separated)."""
+    host = host_header.strip().lower()
+    if not host:
+        return True  # HTTP/1.0 client without Host: not a browser
+    host = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0] if ":" in host else host
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host in ("localhost", "testserver") or host.endswith(".localhost"):
+        return True
+    if host.split(".", 1)[0] == socket.gethostname().lower().split(".", 1)[0]:
+        return True
+    extra = os.environ.get("PGMBENCH_ALLOWED_HOSTS", "")
+    return host in {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+
+def _cross_site(request) -> bool:
+    """CSRF guard for state-changing requests: a page on another origin (any web site open in a browser on
+    this machine) may POST to http://127.0.0.1:<port>/shutdown etc. Browsers send Origin with every POST
+    (and Sec-Fetch-Site); the server's own pages (progress / overview buttons, Swagger UI) are same-origin.
+    Non-browser clients (curl, Invoke-RestMethod, scripts) send neither and are not affected."""
+    origin = request.headers.get("origin")
+    if origin is not None:
+        return origin == "null" or urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower()
+    return request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none")
 
 
 @app.middleware("http")
@@ -53,9 +99,17 @@ async def _read_only_for_remote(request, call_next):
     """With --host 0.0.0.0 other devices can watch progress and reports, but only this machine may change
     anything: every non-GET request (start, stop, shutdown, other refreshes) from a non-loopback client gets a
     403. Exceptions, both bounded by the report job slot and its 5-minute limit: refreshing an existing
-    overview (its stored campaign list) and the preliminary report of the running campaign."""
+    overview (its stored campaign list) and the preliminary report of the running campaign.
+    For every client: unknown Host names (DNS rebinding) and cross-site state-changing requests (CSRF) get a
+    403 as well."""
+    if not _host_allowed(request.headers.get("host", "")):
+        return JSONResponse(
+            {"detail": "unknown Host name (add it to env PGMBENCH_ALLOWED_HOSTS to allow it)"}, status_code=403
+        )
+    if request.method not in _SAFE_METHODS and _cross_site(request):
+        return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
     client = request.client.host if request.client else ""
-    if request.method not in ("GET", "HEAD", "OPTIONS") and client not in _LOCAL and not _remote_ok(request):
+    if request.method not in _SAFE_METHODS and client not in _LOCAL and not _remote_ok(request):
         return JSONResponse(
             {
                 "detail": "read-only from other devices: start / stop / refresh only from the "
@@ -64,7 +118,10 @@ async def _read_only_for_remote(request, call_next):
             },
             status_code=403,
         )
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers.setdefault("X-Frame-Options", "DENY")  # no clickjacking of the POST buttons
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
 
 
 def _remote_ok(request) -> bool:
@@ -90,7 +147,7 @@ class ReportJobs:
     from birth, moved off the benchmark core, read-only DB access. Never inside the server process, where pandas
     / plotly would compete for the GIL with the runner thread. At most one job at a time."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.job: dict = {}
@@ -178,6 +235,7 @@ reports = ReportJobs()
 
 
 def _campaign_dir(campaign: str):
+    _check_name(campaign)  # before any file system access (a UNC path would make Windows contact that host)
     d = (paths.RESULTS / campaign).resolve()
     if paths.RESULTS.resolve() not in d.parents or not (d / "results.sqlite").exists():
         raise HTTPException(404, f"no campaign {campaign!r}")
@@ -190,7 +248,7 @@ def _report_file(campaign: str, metric: str, preliminary: bool = False):
 
 
 def _overview_file(name: str, metric: str = "wall") -> Path:
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
         raise HTTPException(404, f"invalid overview name {name!r}")
     return paths.RESULTS / "_overview" / f"{name}{'' if metric == 'wall' else '-' + metric}.html"
 
@@ -296,37 +354,51 @@ def status() -> dict:
 
 @app.post("/start", summary="Start a new campaign or resume an existing one")
 def start(
-    req: StartRequest = Body(
-        openapi_examples={
-            "smoke (quick, small grids)": {"value": {"campaign": "smoke-1", "plan": "smoke", "stop_at": None}},
-            "overnight": {"value": {"campaign": "overnight-1", "plan": "overnight", "stop_at": "07:30", "passes": 0}},
-            "resume overnight next evening": {"value": {"campaign": "overnight-1", "stop_at": "07:30"}},
-            "A/A control (main vs main)": {"value": {"campaign": "smoke-aa-1", "plan": "smoke", "aa": True}},
-            "Other toolchain (WSL gcc: main vs branch)": {
-                "value": {"campaign": "gcc-smoke-1", "plan": "smoke", "baseline": "main-gcc", "candidate": "branch-gcc"}
-            },
-            "Same commit, two compilers (MSVC vs clang-cl)": {
-                "value": {
-                    "campaign": "msvc-vs-clangcl-1",
-                    "plan": "smoke",
-                    "baseline": "main",
-                    "candidate": "main-clangcl",
-                }
-            },
-        }
-    ),
+    req: Annotated[
+        StartRequest,
+        Body(
+            openapi_examples={
+                "smoke (quick, small grids)": {"value": {"campaign": "smoke-1", "plan": "smoke", "stop_at": None}},
+                "overnight": {
+                    "value": {"campaign": "overnight-1", "plan": "overnight", "stop_at": "07:30", "passes": 0}
+                },
+                "resume overnight next evening": {"value": {"campaign": "overnight-1", "stop_at": "07:30"}},
+                "A/A control (main vs main)": {"value": {"campaign": "smoke-aa-1", "plan": "smoke", "aa": True}},
+                "Other toolchain (WSL gcc: main vs branch)": {
+                    "value": {
+                        "campaign": "gcc-smoke-1",
+                        "plan": "smoke",
+                        "baseline": "main-gcc",
+                        "candidate": "branch-gcc",
+                    }
+                },
+                "Same commit, two compilers (MSVC vs clang-cl)": {
+                    "value": {
+                        "campaign": "msvc-vs-clangcl-1",
+                        "plan": "smoke",
+                        "baseline": "main",
+                        "candidate": "main-clangcl",
+                    }
+                },
+            }
+        ),
+    ],
 ) -> dict:
+    _check_name(req.campaign)
+    if req.plan is not None:  # a plan *name* in configs/ (the CLI also takes a path; the API does not)
+        _check_name(req.plan, "plan", dots=False)
     try:
-        return runner.start(
+        return start_campaign(
+            runner,
             req.campaign,
-            req.plan,
-            req.stop_at,
-            req.passes,
-            req.allow_rebuilt,
-            req.aa,
-            req.baseline,
-            req.candidate,
-            req.until_pass,
+            plan_name=req.plan,
+            stop_at=req.stop_at,
+            passes=req.passes,
+            allow_rebuilt=req.allow_rebuilt,
+            aa=req.aa,
+            baseline=req.baseline,
+            candidate=req.candidate,
+            until_pass=req.until_pass,
         )
     except (RuntimeError, ValueError, FileNotFoundError) as e:
         raise HTTPException(409, str(e)) from e
@@ -334,12 +406,15 @@ def start(
 
 @app.post("/stop", summary="Stop the running campaign (it can be resumed later with /start)")
 def stop(
-    req: StopRequest = Body(
-        openapi_examples={
-            "graceful (finish current trial)": {"value": {"mode": "graceful"}},
-            "immediate (cancel current trial)": {"value": {"mode": "immediate"}},
-        }
-    ),
+    req: Annotated[
+        StopRequest,
+        Body(
+            openapi_examples={
+                "graceful (finish current trial)": {"value": {"mode": "graceful"}},
+                "immediate (cancel current trial)": {"value": {"mode": "immediate"}},
+            }
+        ),
+    ],
 ) -> dict:
     if not runner.running():
         raise HTTPException(409, "nothing is running")
@@ -353,6 +428,7 @@ def campaigns() -> list[dict]:
 
 @app.get("/plans/{plan}", summary="Dry run: number of cases a plan expands to")
 def plan_info(plan: str) -> dict:
+    _check_name(plan, "plan", dots=False)
     try:
         p = load_plan(plan)
     except FileNotFoundError as e:
@@ -398,6 +474,7 @@ def _refresh_if_stale(f: Path) -> None:
     camps = _overview_defs().get(m.group(1)) if m else None
     if not camps:
         return
+    assert m is not None  # camps is only set when m matched
     newest = max((g.stat().st_mtime for c in camps for g in (paths.RESULTS / c).glob("results.sqlite*")), default=0.0)
     if newest > f.stat().st_mtime + 60:
         try:
@@ -410,6 +487,8 @@ def _overview_defs() -> dict[str, list[str]]:
     d = paths.RESULTS / "_overview"
     out = {}
     for f in sorted(d.glob("*.json")) if d.exists() else []:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", f.stem):  # not servable (see _overview_file)
+            continue
         try:
             out[f.stem] = json.loads(f.read_text(encoding="utf-8")).get("campaigns", [])
         except OSError, ValueError:
@@ -435,7 +514,10 @@ def overviews(html_page: bool = Query(True, alias="html", description="HTML page
         }
     if len(defs) == 1:
         return RedirectResponse(_overview_url(next(iter(defs))), status_code=307)
-    items = "".join(f'<li><a href="{_overview_url(n)}">{n}</a>: {", ".join(c)}</li>' for n, c in defs.items())
+    items = "".join(
+        f'<li><a href="{_overview_url(n)}">{html.escape(n)}</a>: {html.escape(", ".join(map(str, c)))}</li>'
+        for n, c in defs.items()
+    )
     return HTMLResponse(f"<h1>overviews</h1><ul>{items or '<li>none yet</li>'}</ul>")
 
 
@@ -450,9 +532,9 @@ def overview(name: str, metric: Literal["wall", "cycles", "core"] = "wall"):
 @app.post("/overview/{name}/refresh", summary="Generate a combined overview in a low-priority background process")
 def overview_refresh(
     name: str,
-    campaigns: list[str] | None = Query(
-        None, description="campaigns in display order; default: the overview's existing list"
-    ),
+    campaigns: Annotated[
+        list[str] | None, Query(description="campaigns in display order; default: the overview's existing list")
+    ] = None,
     metric: Literal["wall", "cycles", "core"] = "wall",
     redirect: bool = False,
 ):
@@ -468,8 +550,7 @@ def overview_refresh(
             404, f"no overview {name!r} yet: pass the campaigns, e.g. ?campaigns=ctl-msvc-1&campaigns=ctl-gcc-1"
         )
     for c in camps:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", c):
-            raise HTTPException(422, f"invalid campaign name {c!r}")
+        _check_name(c)
     try:
         job = reports.start_overview(name, camps, metric)
     except HTTPException:
@@ -563,8 +644,6 @@ def serve(
     base = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
     print(f"\n  progress page : {base}/\n  API (Swagger) : {base}/docs\n  status JSON   : {base}/status\n", flush=True)
     if host not in ("127.0.0.1", "localhost", "::1"):
-        import socket
-
         try:
             ip = socket.gethostbyname(socket.gethostname())
         except OSError:
@@ -572,18 +651,28 @@ def serve(
         print(f"  on the network: http://{ip}:{port}/  (read-only for other devices)\n", flush=True)
     if start:
         try:
-            st = runner.start(
-                start, plan, stop_at, aa=aa, baseline=baseline, candidate=candidate, until_pass=until_pass
+            st = start_campaign(
+                runner,
+                start,
+                plan_name=plan,
+                stop_at=stop_at,
+                aa=aa,
+                baseline=baseline,
+                candidate=candidate,
+                until_pass=until_pass,
             )
             print(
-                f"  started {'A/A control ' if st.get('aa') or aa else ''}campaign {start!r} (plan {plan!r}), stop at: {st.get('stop_at') or 'never'}\n"
-                "  stop: POST /stop (see /docs) or Ctrl+C (the running trial is discarded)\n",
+                f"  {describe_start(st, start, plan, aa)}\n"
+                "  stop: POST /stop (see /docs), pgmbench stop <campaign>, or Ctrl+C (the running trial is "
+                "discarded)\n",
                 flush=True,
             )
         except (RuntimeError, ValueError, FileNotFoundError) as e:
             print(f"  could not start: {e}\n", flush=True)
             if exit_when_done:
                 raise SystemExit(2) from e
+    # results/<campaign>/status.json + results/<campaign>/STOP, as in `pgmbench run` (see headless.py)
+    threading.Thread(target=Monitor(runner, "serve").run_forever, name="monitor", daemon=True).start()
     if exit_when_done:
         threading.Thread(target=_exit_watch, daemon=True).start()
     uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)

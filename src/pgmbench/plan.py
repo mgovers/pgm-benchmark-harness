@@ -92,7 +92,7 @@ class Plan:
     # internal A/A control: a third slot 'control' runs the baseline build in its own process in every trial, so
     # each trial yields an A/B ratio (branch/main) and an A/A ratio (control/main) under identical conditions
     control: bool = False
-    control_env: str | None = None  # env for the control slot (default: Windows <baseline>-aa copy, WSL baseline)
+    control_env: str | None = None  # env for the control slot (default: <baseline>-aa copy; WSL: the baseline)
     # rep order within a trial: "abba" (legacy: alternating pairs) or "random" (a fresh seeded random permutation
     # of the slots per round: no fixed pattern a branch predictor / cache / frequency governor can lock on to)
     order: str = "abba"
@@ -127,15 +127,16 @@ class Plan:
 
 
 def default_control_env(baseline: str) -> str:
-    """Windows: the byte-identical file copy envs/<baseline>-aa (separate DLL pages, like A/B). WSL: the baseline
-    env itself, in its own process (copies are not implemented there; use control_env for an independent build)."""
+    """Windows, native Linux / macOS: the byte-identical file copy envs/<baseline>-aa (separate DLL / shared
+    object pages, like A/B). WSL: the baseline env itself, in its own process (copies are not implemented there;
+    use control_env for an independent build)."""
     from pgmbench.build import aa_env_name, load_build_infos
 
     try:
         platform = load_build_infos([baseline])[baseline]["platform"]
     except FileNotFoundError:
         platform = "windows"
-    return aa_env_name(baseline) if platform == "windows" else baseline
+    return baseline if platform == "wsl" else aa_env_name(baseline)
 
 
 def _apply(plan: Plan, raw: dict) -> Plan:
@@ -144,7 +145,7 @@ def _apply(plan: Plan, raw: dict) -> Plan:
         if k in cfg:
             setattr(plan, k, cfg[k])
     if not isinstance(plan.aa, bool):
-        raise ValueError("aa must be true or false")
+        raise ValueError("aa must be true or false")  # noqa: TRY004 - callers handle ValueError
     from pgmbench.build import check_variant_name
 
     check_variant_name(plan.baseline)

@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from pgmbench import paths
+from pgmbench import paths, repro
 from pgmbench.analysis import stats
 from pgmbench.analysis.load import load
 from pgmbench.analysis.report import (
@@ -35,7 +35,7 @@ OVERVIEW_DIR = "_overview"
 
 def _compiler(camp) -> str:
     b = camp.meta.get("builds", {})
-    cand = b.get("branch") or next(iter(b.values()), {})
+    cand: dict = b.get("branch") or next(iter(b.values()), {})
     tc = cand.get("toolchain", "?")
     return {"msvc": "MSVC", "wsl-gcc": "GCC (WSL)", "wsl-clang": "clang (WSL)", "clang-cl": "clang-cl"}.get(tc, tc)
 
@@ -87,7 +87,14 @@ def _campaign_block(name: str, s: stats.Settings) -> dict:
             "prelim": True,
         }
     camp = load(name)
-    info = {"name": name, "compiler": _compiler(camp), **_progress(camp)}
+    machine = {lab: v for lab, v, _ in repro.describe_machine(camp.meta, camp.sessions)}
+    info = {
+        "name": name,
+        "compiler": _compiler(camp),
+        **_progress(camp),
+        "repro": repro.overview_line(camp.meta),
+        "machine": " · ".join(str(machine.get(k) or "?") for k in ("CPU", "cores / threads", "RAM", "OS")),
+    }
     has_control = "control" in camp.meta.get("builds", {})
     for prelim in (False, True):  # final where any case has enough trials, else preliminary
         sv = dataclasses.replace(s, preliminary=prelim)
@@ -111,9 +118,9 @@ def _links(name: str, folder: Path, metric: str) -> str:
     for prelim, label in ((False, "final"), (True, "preliminary")):
         stem = report_stem(metric, prelim)
         if (folder / name / f"{stem}.html").exists():
+            n = html.escape(name)  # campaign names come from the command line
             out.append(
-                f'{label}: <a href="../{name}/{stem}.html">summary</a> · '
-                f'<a href="../{name}/{stem}-details.html">details</a>'
+                f'{label}: <a href="../{n}/{stem}.html">summary</a> · <a href="../{n}/{stem}-details.html">details</a>'
             )
         else:
             out.append(f"<span style='color:var(--muted)'>{label}: not generated</span>")
@@ -162,6 +169,17 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
         + "".join(rows)
         + "</tbody></table>"
     )
+    repro_lines = [
+        f"<b>{html.escape(b['compiler'])}</b> ({html.escape(b['name'])}): {html.escape(b['repro'])}"
+        + f"<br><span style='color:var(--muted)'>machine: {html.escape(b['machine'])}</span>"
+        for b in blocks
+        if b.get("repro")
+    ]
+    if repro_lines:
+        parts.append(
+            "<p class=small><b>Reproducibility</b> (PGM commits, compiler, Python / numpy, harness commit; "
+            "? = not recorded; full record on each campaign's report):<br>" + "<br>".join(repro_lines) + "</p>"
+        )
 
     # changes side by side
     with_data = [b for b in blocks if b["glance"] is not None]

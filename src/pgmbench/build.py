@@ -11,10 +11,15 @@ A variant is ``name -> (git ref, toolchain)`` (``configs/variants.toml`` or ``--
 * ``clang-cl``  Windows, clang-cl from the Visual Studio LLVM component, MSVC libraries and linker
 * ``wsl-gcc``   Linux in WSL2, gcc/g++ (``CC``/``CXX``)
 * ``wsl-clang`` Linux in WSL2, clang/clang++
+* ``gcc``       native Linux (also a Linux inside WSL on its own) or macOS host, gcc/g++ from PATH
+* ``clang``     native Linux or macOS host, clang/clang++ from PATH (Apple clang + libc++ on macOS)
+
+The first four are built from a Windows host, the native ones on the Linux/macOS host itself; variants
+without a toolchain use the host's default (msvc / gcc on Linux / clang on macOS).
 
 The sources are exported with ``git archive`` from the committed state of the PGM repository, so the
-user's checkout is never touched (no checkout, no worktree, no build directory inside it). Windows variants
-live in ``envs/<name>``; WSL variants are built and installed inside the WSL file system
+user's checkout is never touched (no checkout, no worktree, no build directory inside it). Windows and
+native variants live in ``envs/<name>``; WSL variants are built and installed inside the WSL file system
 (``~/pgmbench/{builds,envs}/<name>``, because building on /mnt/c is very slow), with their build_info.json
 kept on the Windows side in ``envs/<name>/`` like every other variant.
 """
@@ -27,6 +32,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -34,10 +40,18 @@ import tarfile
 import tomllib
 from pathlib import Path, PurePosixPath
 
-from pgmbench import paths
+from pgmbench import paths, repro
 
 PYTHON_VERSION = "3.13"
-TOOLCHAINS = ("msvc", "clang-cl", "wsl-gcc", "wsl-clang")
+WINDOWS_TOOLCHAINS = ("msvc", "clang-cl", "wsl-gcc", "wsl-clang")  # built from a Windows host
+NATIVE_TOOLCHAINS = ("gcc", "clang")  # built on a Linux (also inside WSL) or macOS host itself
+TOOLCHAINS = WINDOWS_TOOLCHAINS + NATIVE_TOOLCHAINS
+HOST_TOOLCHAINS = WINDOWS_TOOLCHAINS if paths.HOST == "windows" else NATIVE_TOOLCHAINS
+# production-like toolchain of this host: variants without an explicit toolchain (e.g. main / branch) use it
+DEFAULT_TOOLCHAIN = {"windows": "msvc", "linux": "gcc", "macos": "clang"}[paths.HOST]
+# native compilers (looked up on PATH); override per variant with cc/cxx. On macOS gcc/g++ are Apple clang:
+# a GCC variant there needs e.g. cc = "gcc-15", cxx = "g++-15" (Homebrew)
+NATIVE_COMPILERS = {"gcc": ("gcc", "g++"), "clang": ("clang", "clang++")}
 # default WSL compilers: Homebrew (Linuxbrew) gcc 16 and llvm clang; override per variant with cc/cxx
 _BREW = "/home/linuxbrew/.linuxbrew"
 WSL_COMPILERS = {
@@ -48,8 +62,15 @@ WSL_LDFLAGS = ""  # dynamic C++ runtime (a static libstdc++/libgcc crashed in PG
 # Homebrew compilers need their own, newer libstdc++ at run time (the system one lacks the GLIBCXX version), and
 # numpy loads libstdc++.so.6 first, so an rpath is not enough: the worker runs with LD_LIBRARY_PATH set to this
 WSL_RUNTIME_LIB = f"{_BREW}/lib/gcc/current"
-# what CMake must report as "The CXX compiler identification is ..."
-COMPILER_ID = {"msvc": "msvc", "clang-cl": "clang", "wsl-gcc": "gnu", "wsl-clang": "clang"}
+# what CMake must report as "The CXX compiler identification is ..." (Apple's clang reports AppleClang)
+COMPILER_ID = {
+    "msvc": ("msvc",),
+    "clang-cl": ("clang",),
+    "wsl-gcc": ("gnu",),
+    "wsl-clang": ("clang",),
+    "gcc": ("gnu",),
+    "clang": ("clang", "appleclang"),
+}
 ACTIVE_FILE = paths.RESULTS / ".active.json"  # written by the runner while a campaign runs
 
 # corporate TLS interception: let uv use the Windows certificate store (inherited by subprocesses)
@@ -62,7 +83,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def resolve(repo: Path, ref: str) -> dict:
     sha = _git(repo, "rev-parse", f"{ref}^{{commit}}")
-    info = {"ref": ref, "sha": sha, "subject": _git(repo, "log", "-1", "--format=%s", sha)}
+    info: dict[str, object] = {"ref": ref, "sha": sha, "subject": _git(repo, "log", "-1", "--format=%s", sha)}
     if ref == "HEAD":
         info["branch_name"] = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
         dirty = _git(repo, "status", "--porcelain", "--untracked-files=no")
@@ -79,13 +100,13 @@ def _variants_toml() -> dict:
 
 
 def load_variants() -> dict[str, dict]:
-    """name -> {"ref", "toolchain"[, "cc", "cxx"]} from configs/variants.toml (defaults: main / branch, MSVC)."""
+    """name -> {"ref", "toolchain"[, "cc", "cxx"]} from configs/variants.toml (default toolchain: the host's)."""
     raw = _variants_toml().get("variants", {})
-    out = {name: {"ref": ref, "toolchain": "msvc"} for name, ref in paths.DEFAULT_VARIANTS.items()}
+    out = {name: {"ref": ref, "toolchain": DEFAULT_TOOLCHAIN} for name, ref in paths.DEFAULT_VARIANTS.items()}
     for name, v in raw.items():
         out[name] = {
             "ref": v["ref"],
-            "toolchain": v.get("toolchain", "msvc"),
+            "toolchain": v.get("toolchain", DEFAULT_TOOLCHAIN),
             **{k: v[k] for k in ("cc", "cxx", "ldflags", "runtime_lib") if k in v},
         }
     for name, v in out.items():
@@ -94,11 +115,11 @@ def load_variants() -> dict[str, dict]:
 
 
 def parse_define(text: str) -> tuple[str, dict]:
-    """``name=ref@toolchain`` (toolchain optional, default msvc; refs may contain '@', e.g. HEAD@{1})."""
+    """``name=ref@toolchain`` (toolchain optional, default: the host's; refs may contain '@', e.g. HEAD@{1})."""
     name, _, rest = text.partition("=")
     ref, sep, tc = rest.rpartition("@")
     if not sep or tc not in TOOLCHAINS:
-        ref, tc = rest, "msvc"
+        ref, tc = rest, DEFAULT_TOOLCHAIN
     if not name or not ref:
         raise ValueError(f"--define expects name=ref[@toolchain], got {text!r}")
     _check_variant(name, tc)
@@ -232,7 +253,7 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
     print(f"[{name}] building wheel with {toolchain} (log: {log_path}) ...")
     t0 = dt.datetime.now()
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
-        proc = subprocess.run(["cmd", "/d", "/c", str(bat)], stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.run(["cmd", "/d", "/c", str(bat)], stdout=log, stderr=subprocess.STDOUT, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"[{name}] build failed, see {log_path}")
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -247,7 +268,21 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
     if not _cmake_used_compiler(log_text, COMPILER_ID[toolchain]):
         raise RuntimeError(f"[{name}] CMake did not use the {toolchain} compiler; see {log_path}")
     wheel = next(dist.glob("*.whl"))
+    return {
+        "wheel": wheel.name,
+        "wheel_sha256": _sha256(wheel),
+        "msvc": msvc,
+        "vctools_version": vctools,
+        "compiler": compiler,
+        "pgm_version": _install_env(name, wheel),
+        "platform": "windows",
+        "build_seconds": round((dt.datetime.now() - t0).total_seconds()),
+    }
 
+
+def _install_env(name: str, wheel: Path, run_env: dict[str, str] | None = None) -> str:
+    """(Re)create envs/<name> with the wheel and the pinned numpy; returns the installed PGM version.
+    run_env: environment for the import check (e.g. LD_LIBRARY_PATH for a non-system compiler runtime)."""
     env = paths.ENVS / name
     if env.exists():
         shutil.rmtree(env)
@@ -257,29 +292,81 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
     subprocess.run(
         ["uv", "pip", "install", "--python", str(py), str(wheel)] + ([f"numpy=={pin}"] if pin else []), check=True
     )
-    pgm_version = subprocess.run(
+    return subprocess.run(
         [str(py), "-c", "import power_grid_model as p; print(p.__version__)"],
         check=True,
         capture_output=True,
         text=True,
+        env=run_env,
     ).stdout.strip()
+
+
+# ------------------------------------------------------------------ native Linux / macOS toolchains
+def _native_compilers(toolchain: str, cc: str | None, cxx: str | None) -> tuple[str, str]:
+    """Absolute compiler paths (PATH lookup of the per-variant override or the toolchain default)."""
+    out = []
+    for given, default in zip((cc, cxx), NATIVE_COMPILERS[toolchain], strict=True):
+        found = shutil.which(given or default)
+        if not found:
+            raise FileNotFoundError(f"compiler {given or default!r} for toolchain {toolchain!r} not found on PATH")
+        out.append(found)
+    return out[0], out[1]
+
+
+def _build_native(
+    name: str, toolchain: str, src_info: dict, repo: Path, cc: str, cxx: str, ldflags: str, runtime_lib: str
+) -> dict:
+    """Same steps as the WSL build, run directly on this Linux/macOS host (sources and env as on Windows)."""
+    work = paths.BUILDS / name
+    src = work / "src"
+    dist = work / "dist"
+    print(f"[{name}] exporting {src_info['ref']} = {src_info['sha'][:10]} -> {src}")
+    _export(repo, src_info["sha"], src)
+    if dist.exists():
+        shutil.rmtree(dist)
+    run_env = {**os.environ, "CC": cc, "CXX": cxx, "LDFLAGS": ldflags}
+    if runtime_lib:  # non-system compiler runtime (cf. WSL_RUNTIME_LIB); the worker gets the same
+        run_env["LD_LIBRARY_PATH"] = runtime_lib
+    compiler = subprocess.run([cxx, "--version"], check=True, capture_output=True, text=True).stdout.splitlines()[0]
+    log_path = work / "build.log"
+    print(f"[{name}] building wheel with {toolchain} ({cxx}; log: {log_path}) ...")
+    t0 = dt.datetime.now()
+    with log_path.open("w", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.run(
+            ["uv", "build", "--wheel", "--python", PYTHON_VERSION, "--out-dir", str(dist), str(src)],
+            check=False,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=run_env,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(f"[{name}] build failed, see {log_path}")
+    if not _cmake_used_compiler(log_path.read_text(encoding="utf-8", errors="replace"), COMPILER_ID[toolchain], cxx):
+        raise RuntimeError(
+            f"[{name}] CMake did not use {cxx} as a {toolchain} compiler ({compiler.strip()}); see {log_path}"
+        )
+    wheel = next(dist.glob("*.whl"))
     return {
         "wheel": wheel.name,
         "wheel_sha256": _sha256(wheel),
-        "msvc": msvc,
-        "vctools_version": vctools,
-        "compiler": compiler,
-        "pgm_version": pgm_version,
-        "platform": "windows",
+        "compiler": compiler.strip(),
+        "pgm_version": _install_env(name, wheel, run_env),
+        "platform": paths.HOST,
+        "os_release": platform.release(),
+        "machine": platform.machine(),
+        "cc": cc,
+        "cxx": cxx,
+        "ldflags": ldflags,
+        "ld_library_path": runtime_lib,
         "build_seconds": round((dt.datetime.now() - t0).total_seconds()),
     }
 
 
-def _cmake_used_compiler(log_text: str, compiler_id: str, path: str | None = None) -> bool:
-    """CMake's own report in the build log: 'The CXX compiler identification is <ID> ...' (and, if given,
-    the compiler path in 'Check for working CXX compiler: <path>')."""
+def _cmake_used_compiler(log_text: str, compiler_ids: tuple[str, ...], path: str | None = None) -> bool:
+    """CMake's own report in the build log: 'The CXX compiler identification is <ID> ...' (one of
+    compiler_ids; and, if given, the compiler path in 'Check for working CXX compiler: <path>')."""
     ids = re.findall(r"the cxx compiler identification is (\w+)", log_text.lower())
-    if not ids or any(i != compiler_id for i in ids):
+    if not ids or any(i not in compiler_ids for i in ids):
         return False
     return path is None or path in log_text
 
@@ -293,7 +380,11 @@ def wsl_distro() -> str:
 def _wslpath(p: str) -> str | None:
     try:
         r = subprocess.run(
-            ["wsl.exe", "-d", wsl_distro(), "--exec", "wslpath", "-u", p], capture_output=True, text=True, timeout=60
+            ["wsl.exe", "-d", wsl_distro(), "--exec", "wslpath", "-u", p],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
         )
         out = r.stdout.strip()
         return out if r.returncode == 0 and out.startswith("/") else None
@@ -326,8 +417,8 @@ def wsl_run(script: str, log: Path | None = None, timeout: float | None = None) 
     try:
         if log:
             with log.open("w", encoding="utf-8", errors="replace") as fh:
-                return subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout)
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                return subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     finally:
         f.unlink(missing_ok=True)
 
@@ -359,6 +450,7 @@ export LDFLAGS="{ldflags}"
 export LD_LIBRARY_PATH="{runtime_lib}"  # also for the import check below (same as the worker)
 echo "@@compiler=$("{cxx}" --version | head -1)"
 uv build --wheel --python {PYTHON_VERSION} --out-dir "$B/dist" "$B/src"
+echo "@@compile_command=$({repro.WSL_COMPILE_COMMAND.format(name=name)})"
 W=$(ls "$B"/dist/*.whl | head -1)
 uv venv --python {PYTHON_VERSION} "$E"
 uv pip install --python "$E/bin/python" "$W" {f"numpy=={pin}" if pin else ""}
@@ -422,8 +514,15 @@ def build_variant(
     runtime_lib: str | None = None,
 ) -> dict:
     _check_variant(name, toolchain)
+    if toolchain not in HOST_TOOLCHAINS:
+        raise ValueError(
+            f"[{name}] toolchain {toolchain!r} cannot be built on this {paths.HOST} host "
+            f"(available here: {', '.join(HOST_TOOLCHAINS)})"
+        )
     if toolchain.startswith("wsl-"):
         cc, cxx = cc or WSL_COMPILERS[toolchain][0], cxx or WSL_COMPILERS[toolchain][1]
+    elif toolchain in NATIVE_TOOLCHAINS:
+        cc, cxx = _native_compilers(toolchain, cc, cxx)
     src_info = resolve(repo, ref)
     info_path = paths.build_info_path(name)
     if info_path.exists() and not force:
@@ -445,6 +544,7 @@ def build_variant(
         )
     t0 = dt.datetime.now()
     if toolchain.startswith("wsl-"):
+        assert cc is not None and cxx is not None  # defaulted above for wsl-* toolchains
         built = _build_wsl(
             name,
             toolchain,
@@ -455,6 +555,9 @@ def build_variant(
             WSL_LDFLAGS if ldflags is None else ldflags,
             WSL_RUNTIME_LIB if runtime_lib is None else runtime_lib,
         )
+    elif toolchain in NATIVE_TOOLCHAINS:
+        assert cc is not None and cxx is not None
+        built = _build_native(name, toolchain, src_info, repo, cc, cxx, ldflags or "", runtime_lib or "")
     else:
         built = _build_windows(name, toolchain, src_info, repo)
     info = {
@@ -467,6 +570,8 @@ def build_variant(
         "built_at": t0.isoformat(timespec="seconds"),
         **built,
     }
+    # for reports only (never part of the build key): build tools, build type, compiler id, C++ flags
+    info["build_details"] = repro.build_details(paths.BUILDS / name, info["wheel_sha256"])
     info_path.parent.mkdir(parents=True, exist_ok=True)
     info_path.write_text(json.dumps(info, indent=2))
     print(f"[{name}] done: {info['wheel']} with {toolchain} ({info['build_seconds']} s)")
@@ -511,7 +616,10 @@ def aa_env_name(baseline: str) -> str:
 
 def _pgm_binaries(env: Path) -> dict[str, str]:
     """sha256 of every file of the installed power_grid_model package (relative path -> hash)."""
-    pkg = next((env / "Lib" / "site-packages").glob("power_grid_model"))
+    # <env>/Lib/site-packages (Windows) or <env>/lib/pythonX.Y/site-packages (Linux, macOS)
+    pkg = next(
+        p for pattern in ("*/site-packages", "*/*/site-packages") for p in env.glob(f"{pattern}/power_grid_model")
+    )
     return {
         str(p.relative_to(pkg)): _sha256(p)
         for p in sorted(pkg.rglob("*"))
@@ -523,11 +631,13 @@ def ensure_aa_env(baseline: str = "main") -> dict:
     """envs/<baseline>-aa: the *same* baseline wheel installed as separate file copies (``--link-mode copy``).
     Two processes loading one DLL file share its physical code pages, which A/B never can (different builds);
     separate copies make the A/A control see the same memory situation as A/B. Byte-identity with
-    envs/<baseline> is verified. Recreated whenever the baseline wheel changes. Windows variants only."""
+    envs/<baseline> is verified. Recreated whenever the baseline wheel changes. Windows and native Linux/macOS
+    variants (not WSL: its envs live inside the VM)."""
     base = load_build_infos([baseline])[baseline]
-    if base["platform"] != "windows":
+    if base["platform"] == "wsl":
         raise ValueError(
-            f"A/A control is only implemented for Windows variants, not {baseline!r} ({base['toolchain']})"
+            f"A/A control is not implemented for WSL variants ({baseline!r}, {base['toolchain']}): "
+            "use control_env with an independent build instead"
         )
     aa = aa_env_name(baseline)
     info_path = paths.build_info_path(aa)

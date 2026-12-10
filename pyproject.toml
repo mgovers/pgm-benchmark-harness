@@ -25,6 +25,8 @@ dev = [
     "mypy",
     "numpy",                             # needed for mypy
     "reuse[charset-normalizer,chardet]", # license check
+    "pytest-cov>=7.1.0",
+    "httpx2>=2.18.1",
 ]
 
 [project.scripts]
@@ -48,6 +50,11 @@ addopts = [
 ]
 xfail_strict = true
 
+[tool.coverage.run]
+# worker/ runs only inside the variant envs (power_grid_model, python 3.13), never in the harness env; it is
+# exercised by the opt-in end-to-end test (pytest --run-slow), which coverage cannot follow into those envs
+omit = ["*/pgmbench/worker/*"]
+
 [tool.ruff]
 line-length = 120
 indent-width = 4
@@ -55,3 +62,31 @@ show-fixes = true
 
 # Assume Python 3.14
 target-version = "py314"
+extend-exclude = ["builds", "envs", "results", ".claude"]  # build trees, campaign data, agent worktrees
+
+[tool.ruff.lint.per-file-ignores]
+# worker/main.py must stay byte-identical (its SHA-256 is recorded in campaign databases).
+# F821: false positive, `model` is bound by tuple unpacking before the lambda that uses it runs.
+"src/pgmbench/worker/main.py" = ["F821"]
+
+[tool.mypy]
+files = ["."]
+exclude = [
+    '^builds/',
+    '^envs/',
+    '^results/',
+    '^cache/',
+    '^\.claude/',
+    '^\.venv/',
+]
+
+[[tool.mypy.overrides]]
+# third-party packages without type information (no stub packages in the dev group)
+module = ["psutil", "pandas", "pandas.*", "scipy", "scipy.*", "plotly", "plotly.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# The worker runs inside the benchmarked envs (power_grid_model is not installed in the harness env) and its
+# files must stay byte-identical (their SHA-256 is recorded in campaign databases), so they are not type-checked.
+module = ["pgmbench.worker.main", "pgmbench.worker.gridgen", "gridgen"]
+ignore_errors = true

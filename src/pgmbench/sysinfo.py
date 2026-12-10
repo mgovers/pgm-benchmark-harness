@@ -2,7 +2,13 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-"""Host introspection and process placement (Windows-first, degrades gracefully elsewhere)."""
+"""Host introspection and process placement (Windows-first, degrades gracefully elsewhere).
+
+Capabilities per host: Windows pins to a chosen P-core and sets priority classes (errors are fatal, as the
+measurement relies on them). Linux pins with sched_setaffinity (psutil) and sets nice values best effort
+(raising priority needs privileges). macOS has no CPU affinity API: workers are not pinned (bench_cpu None,
+recorded as ``cpu_pinning: false`` in the session's host info) and nice values are set best effort.
+"""
 
 from __future__ import annotations
 
@@ -11,9 +17,35 @@ import datetime as dt
 import os
 import platform
 import struct
-import sys
 
 import psutil
+
+from pgmbench.paths import HOST
+
+WINDOWS = HOST == "windows"
+CAN_PIN = hasattr(psutil.Process, "cpu_affinity")  # Windows, Linux; not macOS
+# priority level -> Windows priority class (psutil attribute name) / POSIX nice value
+_PRIORITY = {
+    "idle": ("IDLE_PRIORITY_CLASS", 19),
+    "below_normal": ("BELOW_NORMAL_PRIORITY_CLASS", 10),
+    "high": ("HIGH_PRIORITY_CLASS", -10),
+}
+_warned: set[str] = set()
+
+
+def set_priority(p: psutil.Process, level: str) -> None:
+    """Windows: priority class (errors propagate). POSIX: nice value, best effort: lowering is always
+    allowed, raising needs root/CAP_SYS_NICE, so a refusal only warns (once per level)."""
+    win_class, nice = _PRIORITY[level]
+    if WINDOWS:
+        p.nice(getattr(psutil, win_class))
+        return
+    try:
+        p.nice(nice)
+    except psutil.AccessDenied:
+        if level not in _warned:
+            _warned.add(level)
+            print(f"WARNING: no permission to set nice {nice} ({level}); processes keep their nice value")
 
 
 def cpu_sets() -> list[dict]:
@@ -22,7 +54,7 @@ def cpu_sets() -> list[dict]:
     On hybrid Intel CPUs, P-cores have a higher EfficiencyClass than E-cores. Pinning both variants to
     the same P-core removes the largest single source of run-to-run variance on such machines.
     """
-    if sys.platform != "win32":
+    if not WINDOWS:
         return [{"lp": i, "core": i, "eff": 0} for i in range(os.cpu_count() or 1)]
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     needed = ctypes.c_ulong(0)
@@ -44,12 +76,15 @@ def cpu_sets() -> list[dict]:
     return out
 
 
-def pick_benchmark_cpu() -> tuple[int, list[int]]:
-    """Return (benchmark logical processor, all other logical processors).
+def pick_benchmark_cpu() -> tuple[int | None, list[int]]:
+    """Return (benchmark logical processor, all other logical processors); (None, []) if this OS cannot pin.
 
     Picks a performance core that is not physical core 0 (which takes most interrupts/DPCs), and the
-    first logical processor of it.
+    first logical processor of it. Outside Windows every logical processor counts as its own core (no SMT
+    sibling or E-core detection).
     """
+    if not CAN_PIN:
+        return None, []
     sets = cpu_sets()
     if not sets:
         return 0, []
@@ -70,8 +105,7 @@ def low_impact_self() -> None:
     p = psutil.Process()
     if others:
         p.cpu_affinity(others)
-    if sys.platform == "win32":
-        p.nice(psutil.IDLE_PRIORITY_CLASS)
+    set_priority(p, "idle")
     print(f"low impact: idle priority, logical processors {others} (benchmark core LP {lp} excluded)")
 
 
@@ -79,27 +113,28 @@ def place_worker(pid: int, lp: int | None) -> None:
     p = psutil.Process(pid)
     if lp is not None:
         p.cpu_affinity([lp])
-    if sys.platform == "win32":
-        p.nice(psutil.HIGH_PRIORITY_CLASS)
+    set_priority(p, "high")
 
 
 def check_placement(pid: int, lp: int | None) -> dict:
-    """Verify affinity and priority of the process that actually runs the benchmark."""
+    """Verify affinity and priority of the process that actually runs the benchmark (the priority is only
+    enforced on Windows; elsewhere it is recorded as the nice value)."""
     p = psutil.Process(pid)
-    aff = p.cpu_affinity()
+    aff = p.cpu_affinity() if CAN_PIN else None
     prio = p.nice()
-    ok = (lp is None or aff == [lp]) and (sys.platform != "win32" or prio == psutil.HIGH_PRIORITY_CLASS)
+    ok = (lp is None or aff == [lp]) and (not WINDOWS or prio == psutil.HIGH_PRIORITY_CLASS)
     return {"ok": ok, "affinity": aff, "priority": int(prio)}
 
 
 def place_controller(others: list[int]) -> None:
-    """Keep the controller/REST server off the benchmark core and at lower priority."""
+    """Keep the controller/REST server off the benchmark core and at lower priority (Windows only: a POSIX
+    nice value is inherited by the workers it spawns, and raising it back needs privileges)."""
     p = psutil.Process()
     try:
         if others:
             p.cpu_affinity(others)
-        if sys.platform == "win32":
-            p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+        if WINDOWS:
+            set_priority(p, "below_normal")
     except psutil.Error, OSError:
         pass
 
@@ -114,6 +149,7 @@ def host_info() -> dict:
         "logical_cpus": psutil.cpu_count(),
         "physical_cpus": psutil.cpu_count(logical=False),
         "efficiency_classes": sorted({s["eff"] for s in sets}),
+        "cpu_pinning": CAN_PIN,
         "memory_gb": round(vm.total / 2**30, 1),
         "power_plugged": getattr(psutil.sensors_battery(), "power_plugged", None)
         if hasattr(psutil, "sensors_battery")
