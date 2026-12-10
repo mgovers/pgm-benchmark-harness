@@ -48,6 +48,15 @@ class Tree:
 
 
 @pytest.fixture(autouse=True)
+def _no_outer_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests that use git on a throwaway repo must not see the outer repository: under a pre-commit hook
+    (`git commit -a`) GIT_INDEX_FILE etc. point at this repo, and `git -C <tmp> add` would write into it."""
+    for k in list(os.environ):
+        if k.startswith("GIT_"):
+            monkeypatch.delenv(k)
+
+
+@pytest.fixture(autouse=True)
 def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tree:
     t = Tree(tmp_path, tmp_path / "results", tmp_path / "envs", tmp_path / "builds")
     monkeypatch.setattr(paths, "RESULTS", t.results)

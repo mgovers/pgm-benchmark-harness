@@ -573,7 +573,11 @@ def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settin
     for k, r in g.iterrows():
         sign, color = change_marker(r["gm"], m)
         aa_txt = fmt_change(r["aa_gm"], r["aa_sd"]) if np.isfinite(r["aa_gm"]) else ""
-        verdicts = f"{r['faster']} faster / {r['slower']} slower of {r['tested']}" if r["tested"] else "not tested yet"
+        verdicts = (
+            f"{int(r['faster'])} faster / {int(r['slower'])} slower of {int(r['tested'])}"
+            if r["tested"]
+            else "not tested yet"
+        )
         rows.append(
             f"<tr><td style='text-align:left'>{html.escape(k)}</td><td>{r['cases']}</td>"
             f"<td><b>{fmt_change(r['gm'], r['sd'])}</b></td>"

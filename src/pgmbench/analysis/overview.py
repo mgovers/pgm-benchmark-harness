@@ -206,7 +206,7 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
                     else ""
                 )
                 ver = (
-                    f"<br><span class=small>{r['faster']}↓ {r['slower']}↑ of {r['tested']} sig.</span>"
+                    f"<br><span class=small>{int(r['faster'])}↓ {int(r['slower'])}↑ of {int(r['tested'])} sig.</span>"
                     if r["tested"]
                     else ""
                 )
