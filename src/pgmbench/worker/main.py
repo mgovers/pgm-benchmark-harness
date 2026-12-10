@@ -31,16 +31,15 @@ os.dup2(2, 1)
 _OUT = os.fdopen(_proto_fd, "w", buffering=1, encoding="utf-8")
 sys.stdout = sys.stderr
 
-import numpy as np  # noqa: E402
+import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import gridgen  # noqa: E402
-
-import power_grid_model as pgm  # noqa: E402
-from power_grid_model import CalculationMethod, ComponentType, PowerGridModel  # noqa: E402
+import gridgen
+import power_grid_model as pgm
+from power_grid_model import CalculationMethod, ComponentType, PowerGridModel
 
 try:  # opt-in benchmark logger (iteration counts + per-phase timings)
-    from power_grid_model._core.logger import Logger, LoggerType  # noqa: E402
+    from power_grid_model._core.logger import Logger, LoggerType
 except ImportError:  # pragma: no cover
     Logger = LoggerType = None
 
@@ -117,7 +116,7 @@ def cmd_prepare(msg: dict) -> dict:
     return {
         "fingerprint": gridgen.fingerprint(S.input_data, S.update_data),
         "gen_seconds": time.perf_counter() - t0,
-        "n_lines": int(len(S.input_data[ComponentType.line])),
+        "n_lines": len(S.input_data[ComponentType.line]),
     }
 
 

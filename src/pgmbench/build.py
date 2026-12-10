@@ -328,7 +328,7 @@ echo "@@kernel=$(uname -r)"
         hint = f" ({missing[0]}; install it in WSL, e.g. `brew install gcc llvm`)" if missing else ""
         raise RuntimeError(f"[{name}] WSL build failed{hint}, see {log_path}")
     # markers may follow a build-log line without a trailing newline: match them anywhere in a line
-    kv = dict(re.findall(r"@@(\w+)=(.*)$", text, flags=re.M))
+    kv = dict(re.findall(r"@@(\w+)=(.*)$", text, flags=re.MULTILINE))
     if not _cmake_used_compiler(text, COMPILER_ID[toolchain], cxx):
         raise RuntimeError(f"[{name}] CMake did not use {cxx}; see {log_path}")
     return {"wheel": kv["wheel"], "wheel_sha256": kv["wheel_sha256"], "compiler": kv["compiler"],

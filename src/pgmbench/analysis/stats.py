@@ -351,7 +351,7 @@ def aa_bias(ct_aa: pd.DataFrame, s: Settings) -> dict:
         flags.append(f"{int(sig.sum())} of {len(c)} A/A cases significant (expected <= {max(2, s.alpha * len(c)):.0f})")
     hw = 100 * (np.sqrt(c["ci90_hi"] / c["ci90_lo"]) - 1)
     status = "bias suspected" if flags else ("shift" if warnings else "ok")
-    return {"cases": int(len(c)), "mean_ratio": res.get("ratio"), "ci90_lo": lo, "ci90_hi": hi,
+    return {"cases": len(c), "mean_ratio": res.get("ratio"), "ci90_lo": lo, "ci90_hi": hi,
             "significant": int(sig.sum()), "median_ci90_halfwidth_pct": float(np.median(hw)) if len(hw) else None,
             "status": status, "flags": flags + warnings}
 

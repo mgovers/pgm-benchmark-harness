@@ -105,7 +105,7 @@ def load(campaign: str) -> Campaign:
     if not db.exists():
         raise FileNotFoundError(db)
     con = _connect(db)
-    q = lambda sql: pd.read_sql_query(sql, con)  # noqa: E731
+    q = lambda sql: pd.read_sql_query(sql, con)
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
     meta = {k: json.loads(v) for k, v in con.execute("SELECT key, value FROM meta")}
     cases = q("SELECT * FROM cases")

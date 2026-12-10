@@ -34,4 +34,4 @@ def run_report(campaigns: list[str], metric: str = "wall", margin: float = 0.02,
         time.sleep(watch * 60)
 
 
-__all__ = ["run_report", "paths"]
+__all__ = ["paths", "run_report"]

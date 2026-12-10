@@ -28,22 +28,29 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import uuid
 import os
 import queue
 import random
 import statistics
 import subprocess
 import threading
-import zlib
 import time
+import uuid
+import zlib
 from pathlib import Path
 
 import psutil
 
 from pgmbench import paths, sysinfo
-from pgmbench.build import (ACTIVE_FILE, aa_env_name, check_variant_name, ensure_aa_env, load_build_infos,
-                            to_wsl_path, wsl_distro)
+from pgmbench.build import (
+    ACTIVE_FILE,
+    aa_env_name,
+    check_variant_name,
+    ensure_aa_env,
+    load_build_infos,
+    to_wsl_path,
+    wsl_distro,
+)
 from pgmbench.plan import Plan, dominates, expand, load_plan, pass_order, plan_from_raw
 from pgmbench.store import SCHEMA_VERSION, Store, now
 

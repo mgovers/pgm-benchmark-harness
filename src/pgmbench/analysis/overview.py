@@ -16,8 +16,15 @@ import pandas as pd
 from pgmbench import paths
 from pgmbench.analysis import stats
 from pgmbench.analysis.load import load
-from pgmbench.analysis.report import (METRIC_TEXT, _write_html, change_marker, fmt_change, glance_order,
-                                      glance_rows, report_stem)
+from pgmbench.analysis.report import (
+    METRIC_TEXT,
+    _write_html,
+    change_marker,
+    fmt_change,
+    glance_order,
+    glance_rows,
+    report_stem,
+)
 
 OVERVIEW_DIR = "_overview"
 

@@ -17,7 +17,7 @@ from pgmbench.analysis import scaling, stats
 from pgmbench.analysis.load import Campaign, batch_order, load, topology_key
 from pgmbench.theme import THEME_BODY, THEME_CSS, THEME_HEAD
 
-PCT = lambda r: 100 * (r - 1)  # noqa: E731
+PCT = lambda r: 100 * (r - 1)
 METRIC_SHORT = {"wall": "wall-clock", "cycles": "CPU cycles", "core": "C++ core time"}
 METRIC_TEXT = {"wall": "wall-clock time of the Python API call (no logger registered)",
                "cycles": "process CPU time in TSC reference cycles (excludes time descheduled)",
@@ -263,7 +263,7 @@ def fig_noise(tr: pd.DataFrame, reps: pd.DataFrame, ct: pd.DataFrame, s: stats.S
     sym = ct.set_index("case_id")["symmetric"] if len(ct) else pd.Series(dtype=bool)
     t = tr.copy()
     t["sym"] = t["case_id"].map(sym).map({True: "sym", False: "asym"})
-    iso = lambda x: [v.isoformat() for v in pd.to_datetime(x)]  # noqa: E731
+    iso = lambda x: [v.isoformat() for v in pd.to_datetime(x)]
     data = []
     for name, color in (("asym", "#c0392b"), ("sym", "#2471a3")):
         g = t[t["sym"] == name]
@@ -413,7 +413,6 @@ def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settin
 
 def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
     """Internal A/A: control vs main (both the baseline build, separate processes) in the same trials as A/B."""
-    import dataclasses
 
     ct_aa = _aa_table(camp, s)
     out = ["<h2>Internal A/A control &mdash; <i>control</i> vs <i>main</i> (both the baseline build)</h2>"
@@ -589,8 +588,8 @@ def nav_bar(campaign: str, folder: Path, metric: str, preliminary: bool, details
             here = m == metric and prelim == preliminary
             exists = here or (folder / f"{stem}.html").exists()
             if exists:
-                summ = f"<b>summary</b>" if here and not details else f'<a href="{stem}.html">summary</a>'
-                det = f"<b>details</b>" if here and details else f'<a href="{stem}-details.html">details</a>'
+                summ = "<b>summary</b>" if here and not details else f'<a href="{stem}.html">summary</a>'
+                det = "<b>details</b>" if here and details else f'<a href="{stem}-details.html">details</a>'
                 row.append(f"<td>{METRIC_SHORT[m]}: {summ} · {det}</td>")
             else:
                 cmd = f"uv run pgmbench report {campaign}" + ("" if m == "wall" else f" --metric {m}") + \
