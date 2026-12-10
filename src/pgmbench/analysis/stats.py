@@ -220,7 +220,7 @@ def case_table(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
     for col in ("q_regression", "q_improvement", "q_equivalence"):
         ct[col] = np.nan
     eligible = ~ct["low_n"] & ct["p_regression"].notna() if "p_regression" in ct else pd.Series(False, ct.index)
-    for _, idx in ct[eligible].groupby("comparability").groups.items():
+    for idx in ct[eligible].groupby("comparability").groups.values():
         for p, qcol in (("p_regression", "q_regression"), ("p_improvement", "q_improvement"),
                         ("p_equivalence", "q_equivalence")):
             ct.loc[idx, qcol] = bh(ct.loc[idx, p].to_numpy())
@@ -315,7 +315,7 @@ def effects_model(ct: pd.DataFrame) -> pd.DataFrame:
         cov = xtx_inv @ (X.T * e**2) @ X @ xtx_inv * n / max(n - k, 1)  # HC1
         bse = np.sqrt(np.clip(np.diag(cov), 0, None))
         tcrit = stats.t.ppf(0.975, max(n - k, 1))
-        ref = f"{sorted(cm.unique())[0]} / {topos[0]}"
+        ref = f"{min(cm.unique())} / {topos[0]}"
         for name, b, se in zip(cols, beta, bse):
             out.append({"subset": "sym" if sym else "asym", "term": name, "effect_pct": 100 * (np.exp(b) - 1),
                         "ci95_lo_pct": 100 * (np.exp(b - tcrit * se) - 1),

@@ -98,12 +98,12 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
     gen = dt.datetime.now().isoformat(timespec="seconds")
     m = 100 * s.margin
 
-    parts = [f"<h1>pgmbench overview: {html.escape(name)}</h1><p class=small>generated {gen} &middot; "
+    parts = [(f"<h1>pgmbench overview: {html.escape(name)}</h1><p class=small>generated {gen} &middot; "
              f"{len(campaigns)} campaigns &middot; metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; "
              f"margin ±{m:g}%"
              # works when served by `pgmbench serve` (also from other devices); a no-op as a local file
              f' &middot; <form method="post" action="/overview/{html.escape(name)}/refresh?metric={s.metric}'
-             '&redirect=true" style="display:inline"><button>refresh</button></form> (takes ~10 s, then reload)</p>']
+             '&redirect=true" style="display:inline"><button>refresh</button></form> (takes ~10 s, then reload)</p>')]
 
     # progress
     rows = []
@@ -139,7 +139,7 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
                     cells.append("<td></td>")
                     continue
                 r = g.loc[k]
-                sign, color = change_marker(r["gm"], m)
+                _sign, color = change_marker(r["gm"], m)
                 aa = (f"<br><span class=small style='color:var(--muted)'>A/A {r['aa_gm']:+.1f}% (±{r['aa_sd']:.1f})</span>"
                       if np.isfinite(r["aa_gm"]) else "")
                 ver = (f"<br><span class=small>{r['faster']}↓ {r['slower']}↑ of {r['tested']} sig.</span>"

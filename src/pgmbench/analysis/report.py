@@ -415,11 +415,11 @@ def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
     """Internal A/A: control vs main (both the baseline build, separate processes) in the same trials as A/B."""
 
     ct_aa = _aa_table(camp, s)
-    out = ["<h2>Internal A/A control &mdash; <i>control</i> vs <i>main</i> (both the baseline build)</h2>"
+    out = [("<h2>Internal A/A control &mdash; <i>control</i> vs <i>main</i> (both the baseline build)</h2>"
            "<p class=small>Measured in the same trials as the A/B comparison, with the same rules. There is no true "
            "difference here: a cross-case shift or more significant cases than the FDR allows point to a bias of "
            "the setup (slot, process, order), which would affect the A/B verdicts below in the same way. "
-           "The CI half-width is the resolution of this campaign.</p>"]
+           "The CI half-width is the resolution of this campaign.</p>")]
     if ct_aa.empty:
         return "".join(out) + "<p><i>no A/A trials yet</i></p>"
     bias = stats.aa_bias(ct_aa, s)
@@ -690,8 +690,8 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     parts.append(significance_section(camp, ct, dims, s))
 
     a, d = f"{100 * s.alpha:g}%", f"{100 * s.margin:g}%"
-    rule = [("equivalent", f"q H_equiv &lt; {s.alpha:g} and the 90% CI inside ±{d} (checked first: a tiny but "
-                           "significant difference is still practically equivalent)"),
+    rule = [("equivalent", (f"q H_equiv &lt; {s.alpha:g} and the 90% CI inside ±{d} (checked first: a tiny but "
+                           "significant difference is still practically equivalent)")),
             ("regression", f"q H_reg &lt; {s.alpha:g} and the 90% CI entirely above +{d}"),
             ("possible regression", f"q H_reg &lt; {s.alpha:g}, but the 90% CI reaches below +{d}"),
             ("improvement", f"q H_imp &lt; {s.alpha:g} and the 90% CI entirely below −{d}"),
@@ -846,8 +846,8 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     title = f"pgmbench {html.escape(campaign)}"
     _write_html(out, title, parts)
     _write_html(details, title + " (details)",
-                [f'<h1>pgmbench report details: {html.escape(campaign)}</h1><p class=small>generated {gen} &middot; '
-                 f'metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; <a href="{out.name}">back to the summary</a></p>',
+                [(f'<h1>pgmbench report details: {html.escape(campaign)}</h1><p class=small>generated {gen} &middot; '
+                 f'metric: <b>{METRIC_TEXT[s.metric]}</b> &middot; <a href="{out.name}">back to the summary</a></p>'),
                  nav_bar(campaign, out.parent, s.metric, s.preliminary, details=True)]
                 + det)
     return out

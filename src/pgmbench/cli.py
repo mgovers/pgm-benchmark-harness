@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> None:
     p_build.add_argument("--low-impact", action="store_true",
                          help="Windows builds: idle priority, off the benchmark core (to build while a campaign "
                               "runs; WSL builds cannot be kept off a host core and are refused)")
-    p_vars = sub.add_parser("variants", help="list the configured variants and their build state")
+    sub.add_parser("variants", help="list the configured variants and their build state")
 
     p_serve = sub.add_parser("serve", help="start the REST control server (and optionally a campaign)")
     p_serve.add_argument("--host", default=_default_host(),

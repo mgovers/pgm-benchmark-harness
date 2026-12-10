@@ -39,7 +39,7 @@ def _topology(kind: str, n_nodes: int, rng: np.random.Generator) -> tuple[np.nda
         idx = np.arange(1, n)
         pos = idx - 1
         depth = pos % FEEDER_LEN
-        feeder = pos // FEEDER_LEN
+        pos // FEEDER_LEN
         frm = np.where(depth == 0, 0, idx - 1)
         to = idx
         if kind == "light":
@@ -57,7 +57,7 @@ def _topology(kind: str, n_nodes: int, rng: np.random.Generator) -> tuple[np.nda
         m = n - 1
         side = max(2, math.ceil(math.sqrt(m)))
         ids = np.arange(1, n)
-        r, c = divmod(ids - 1, side)
+        _r, c = divmod(ids - 1, side)
         f_list, t_list = [], []
         right = (c + 1 < side) & (ids + 1 < n)
         f_list.append(ids[right])
