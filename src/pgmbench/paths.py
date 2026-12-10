@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Well-known locations of the harness."""
 
 from pathlib import Path

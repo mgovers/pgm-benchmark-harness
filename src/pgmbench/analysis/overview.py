@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Combined overview of several campaigns (e.g. one per compiler): progress, the at-a-glance changes side by side,
 and links to each campaign's own reports. `pgmbench report <campaign>` refreshes the overviews that include it. Written to results/_overview/<name>.html, so the links
 (../<campaign>/report.html) work from the file system and from the server (/report/_overview/<name>.html)."""

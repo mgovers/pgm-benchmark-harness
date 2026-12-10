@@ -1,3 +1,7 @@
+<!-- SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+
+SPDX-License-Identifier: MPL-2.0 -->
+
 # pgmbench: A/B runtime benchmark of power-grid-model branches
 
 Compares the runtime of the branch checked out in `../mgovers-power-grid-model` against its `main`,

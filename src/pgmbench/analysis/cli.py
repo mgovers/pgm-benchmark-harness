@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """`pgmbench report`: one-off or periodic (--watch) report generation, designed to run next to a benchmark."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Contributors to the Power Grid Model project <powergridmodel@lfenergy.org>
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
 #
 # SPDX-License-Identifier: MPL-2.0
 
@@ -15,7 +15,7 @@ repos:
         entry: uv run --frozen pytest
         language: system
         pass_filenames: false
-        types_or: [ python, c++, c, json ]
+        types_or: [ python, json ]
       - id: ruff-format
         name: ruff-format
         entry: uv run --frozen ruff format
@@ -34,16 +34,3 @@ repos:
         language: system
         pass_filenames: false
         types: [ python ]
-      - id: clang-format
-        name: clang-format
-        entry: uv run --frozen clang-format -style=file -i
-        language: system
-        pass_filenames: true
-        types_or: [ c++, c ]
-      - id: gersemi
-        name: cmake-linter
-        alias: cmake-linter
-        entry: uv run --frozen gersemi -i --warnings-as-errors
-        language: system
-        pass_filenames: true
-        types: [ cmake ]

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Command line entry point: ``uv run pgmbench <command>``."""
 
 from __future__ import annotations

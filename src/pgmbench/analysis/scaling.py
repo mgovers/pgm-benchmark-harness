@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Scaling analysis per configuration (calc, method, symmetry, topology, load_scale).
 
 1. Effect-size trend (primary, statistically sound): the per-trial paired log-ratios of the configuration's

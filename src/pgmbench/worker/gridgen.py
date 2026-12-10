@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Deterministic synthetic grid generator.
 
 Runs inside a variant environment (only needs numpy + power_grid_model). Given the same case key,

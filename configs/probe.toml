@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Mid-size probe (~minutes): exercises pruning, stop/resume and the cost model at n = 1000 / 10000.
 [plan]
 name = "probe"

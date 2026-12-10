@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Full analysis with the internal A/A control, random rep order and adaptive trials.
 #
 # Same search space as overnight.toml. Every trial measures three slots: main (baseline), branch (candidate)

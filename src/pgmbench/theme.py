@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Light / dark theme shared by the reports, the overviews and the server's progress page."""
 
 # Dark by default, light on request (button, remembered per browser in localStorage: the reports, overviews and

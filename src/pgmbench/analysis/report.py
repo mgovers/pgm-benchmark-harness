@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Self-contained HTML report (plotly) + CSV exports for one campaign."""
 
 from __future__ import annotations

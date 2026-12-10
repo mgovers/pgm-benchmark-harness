@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Benchmark plans: a TOML file in ``configs/`` expands into a deterministic list of cases.
 
 A case is one point in the search space::

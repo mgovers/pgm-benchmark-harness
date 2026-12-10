@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Benchmark worker: runs inside ONE variant environment (main or branch) and executes commands sent by
 the orchestrator as JSON lines on stdin. Replies are JSON lines prefixed with ``@@`` on a private copy of
 file descriptor 1; fd 1 itself is redirected to stderr so that C-level writes from the core cannot corrupt

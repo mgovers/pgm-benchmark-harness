@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Development check: a handful of tiny cases, finishes in seconds.
 [plan]
 name = "tiny"

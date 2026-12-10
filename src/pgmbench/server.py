@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """REST control server.
 
 ``uv run pgmbench serve`` prints two URLs: the minimal progress page and the interactive API docs

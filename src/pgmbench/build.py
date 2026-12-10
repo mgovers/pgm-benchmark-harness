@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Build production-like wheels (scikit-build-core with the repository's pyproject.toml: CMake Release, Ninja)
 of named *variants* and install each into its own isolated virtual environment.
 

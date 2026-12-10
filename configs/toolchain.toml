@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Short preliminary comparison for another toolchain / commit pairing (about 15-25 min for 3 passes):
 # all methods, topologies and symmetries on 100 / 1k / 10k-node grids, single calculation and small batches.
 #   uv run pgmbench serve --start gcc-1 --plan toolchain --baseline main-gcc --candidate branch-gcc --exit-when-done

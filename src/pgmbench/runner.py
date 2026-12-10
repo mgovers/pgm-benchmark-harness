@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Campaign runner (orchestrator).
 
 Design choices to suppress noise from other Windows processes rather than wait for a quiet window:

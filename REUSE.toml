@@ -8,7 +8,7 @@ SPDX-PackageSupplier = "Martijn Govers <martygovers@hotmail.com>"
 SPDX-PackageDownloadLocation = "https://github.com/PowerGridModel/power-grid-model"
 
 [[annotations]]
-path = ["*.json", "**/*.json"]
+path = ["*.json", "**/*.json", "uv.lock"]
 precedence = "override"
 SPDX-FileCopyrightText = "Martijn Govers <martygovers@hotmail.com>"
 SPDX-License-Identifier = "MPL-2.0"

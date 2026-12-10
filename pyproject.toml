@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 [project]
 name = "pgmbench"
 version = "0.1.0"
@@ -36,7 +40,7 @@ packages = ["src/pgmbench"]
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]
 addopts = [
-    "--cov=power_grid_model",
+    "--cov=pgmbench",
     "--cov-report=term",
     "--cov-report=html:python_cov_html",
     "--cov-report=xml:python_coverage.xml",

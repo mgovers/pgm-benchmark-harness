@@ -1,6 +1,12 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 .venv/
 __pycache__/
 *.pyc
+.mypy_cache/
+.ruff_cache/
 # build products and per-variant environments (reproducible via `pgmbench build`)
 builds/
 envs/

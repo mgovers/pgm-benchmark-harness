@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Host introspection and process placement (Windows-first, degrades gracefully elsewhere)."""
 
 from __future__ import annotations

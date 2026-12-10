@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Quick full-coverage run on small grids: all methods, all topologies, sym + asym.
 # Most repetitions are sub-millisecond; the whole plan takes a few minutes.
 [plan]

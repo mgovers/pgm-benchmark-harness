@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """Read a campaign database (read-only, safe while a run is writing to it) into pandas frames."""
 
 from __future__ import annotations

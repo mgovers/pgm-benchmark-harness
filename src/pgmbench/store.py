@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 """SQLite result store, one database per campaign (``results/<campaign>/results.sqlite``).
 
 A *trial* = one case in one pass: both variants prepared, validated (once per case), warmed up and

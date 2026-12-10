@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Build variants: name -> git ref in the PGM repository + toolchain.
 #   msvc       Windows, MSVC (production configuration)
 #   clang-cl   Windows, clang-cl from the Visual Studio LLVM component (MSVC headers, libraries, linker)

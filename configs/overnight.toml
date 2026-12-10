@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Full data gathering, meant to run overnight (and to be resumed on following evenings).
 #
 # Search space: calc x method x symmetry x topology x n_nodes x batch x load_scale. The full factorial is
