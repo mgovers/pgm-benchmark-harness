@@ -192,3 +192,25 @@ def test_run_report_cli(tree, monkeypatch: pytest.MonkeyPatch, capsys: pytest.Ca
     with pytest.raises(KeyboardInterrupt):
         acli.run_report(["c"], metric="cycles", keep_noisy=True, watch=0.5)
     assert sleeps == [30.0]
+
+
+def test_robust_range_ignores_extreme_ci_bars() -> None:
+    from pgmbench.analysis.report import _cut_note, robust_range
+
+    pct = np.linspace(-10, 10, 100)
+    lo, hi = pct - 3, pct + 3
+    hi[0] = 500.0  # one very noisy case
+    rng, cut = robust_range(pct, lo, hi, margin=0.02)
+    assert rng is not None and rng[1] < 30 and rng[0] < -10
+    assert cut == 1 and "1 CI bar " in _cut_note(cut)
+    assert _cut_note(0) == ""
+    assert robust_range([], [], [], 0.02) == (None, 0)
+    rng, cut = robust_range([0.1], [], [], 0.02)  # margin lines stay visible
+    assert rng is not None and rng[0] < -2 < 2 < rng[1] and cut == 0
+    rng, cut = robust_range([1, 2, 3], [0, 1, 2], [2, 3, 500], 0.02)  # few cases: the outlier bar is still cut
+    assert rng is not None and rng[1] < 10 and cut == 1
+    nan = float("nan")
+    rng, cut = robust_range([1.0, 2.0], [nan, 1.0], [nan, 3.0], 0.02)  # NaN CI bounds: ignored, not counted
+    assert rng is not None and cut == 0
+    rng, _ = robust_range([0.0], [nan], [nan], 0.0)  # never an empty range
+    assert rng is not None and rng[1] > rng[0]

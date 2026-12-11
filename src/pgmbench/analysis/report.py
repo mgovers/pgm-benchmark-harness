@@ -241,6 +241,27 @@ def fig_box(ct: pd.DataFrame, dim: str, margin: float, min_trials: int = stats.M
     return fig
 
 
+def robust_range(pct, lo, hi, margin: float, q: float = 0.02, pad: float = 0.08) -> tuple[list[float] | None, int]:
+    """Axis range (in %) for a change plot with CI bars, and how many bars it cuts off.
+
+    Every point stays visible; the CI bars only widen the range up to their 2% / 98% quantiles. Without this a
+    handful of very short, noisy cases (CI of +100% or, with 2 trials, +500%) set the scale and squash the rest
+    of the plot into a thin band. Bars beyond the range are cut off at the edge (plotly clips them)."""
+    pct, lo, hi = (pd.Series(v, dtype=float).dropna() for v in (pct, lo, hi))
+    if pct.empty:
+        return None, 0
+    # no interpolation: with few cases an interpolated 98% quantile lands (almost) on the extreme bar itself
+    a = min(pct.min(), lo.quantile(q, interpolation="higher") if len(lo) else pct.min(), -100 * margin)
+    b = max(pct.max(), hi.quantile(1 - q, interpolation="lower") if len(hi) else pct.max(), 100 * margin)
+    p = max(pad * (b - a), 1.0)  # never an empty range (all values equal and margin 0)
+    rng = [float(a - p), float(b + p)]
+    return rng, int((lo < rng[0]).sum() + (hi > rng[1]).sum())
+
+
+def _cut_note(n: int) -> str:
+    return f"; {n} CI bar{'s' if n != 1 else ''} cut off at the axis (very noisy cases, see hover)" if n else ""
+
+
 def fig_ratio_vs_work(ct: pd.DataFrame, margin: float) -> go.Figure:
     c = stats.usable(ct)
     c = c[c["batch"] != "init"].copy()
@@ -275,18 +296,20 @@ def fig_ratio_vs_work(ct: pd.DataFrame, margin: float) -> go.Figure:
                     "thickness": 0.6,
                     "width": 0,
                 },
-                text=g["label"],
-                hovertemplate="%{text}<br>%{y:.2f}%<extra></extra>",
+                customdata=np.stack([g["label"], PCT(g["ci90_lo"]).round(1), PCT(g["ci90_hi"]).round(1)], axis=-1),
+                hovertemplate="%{customdata[0]}<br>%{y:.2f}% [90% CI %{customdata[1]}, %{customdata[2]}]<extra></extra>",
                 row=1,
                 col=i,
             )
         for y in (-100 * margin, 100 * margin):
             fig.add_hline(y=y, line={"dash": "dot", "color": "#555", "width": 1}, row=1, col=i)
+    rng, cut = robust_range(c["pct"], PCT(c["ci90_lo"]), PCT(c["ci90_hi"]), margin)
     fig.update_xaxes(type="log", title="work = n_nodes x max(scenarios, 1)")
     fig.update_yaxes(title="% change", col=1)
+    fig.update_yaxes(range=rng)
     fig.update_layout(
         title="Does the difference grow with problem size?<br><sup>circle radial, diamond lightly meshed, "
-        "square heavily meshed; bars = 90% CI; see the trend table for the test</sup>",
+        f"square heavily meshed; bars = 90% CI{_cut_note(cut)}; see the trend table for the test</sup>",
         height=470,
     )
     return fig
@@ -311,18 +334,20 @@ def fig_forest(ct: pd.DataFrame, sym: bool, margin: float, min_trials: int = sta
                 "thickness": 1,
                 "width": 0,
             },
-            customdata=np.stack([c["verdict"], c["trials"]], axis=-1) if len(c) else None,
-            hovertemplate="%{y}<br>%{x:.2f}%<br>%{customdata[0]} (trials=%{customdata[1]})<extra></extra>",
+            customdata=np.stack([c["verdict"], c["trials"], lo.round(1), hi.round(1)], axis=-1) if len(c) else None,
+            hovertemplate="%{y}<br>%{x:.2f}% [90% CI %{customdata[2]}, %{customdata[3]}]"
+            "<br>%{customdata[0]} (trials=%{customdata[1]})<extra></extra>",
         )
     )
     for x in (-100 * margin, 0, 100 * margin):
         fig.add_vline(x=x, line={"dash": "dot" if x else "solid", "color": "#555", "width": 1})
+    rng, cut = robust_range(c["pct"], lo, hi, margin)
     fig.update_layout(
         title=f"Forest plot, {'symmetric' if sym else 'asymmetric'} cases (≥ {min_trials} trial{'s' if min_trials != 1 else ''}):"
-        " % change with 90% CI, colour = verdict",
+        f" % change with 90% CI, colour = verdict{f'<br><sup>{_cut_note(cut)[2:]}</sup>' if cut else ''}",
         height=max(300, 11 * len(c) + 140),
         yaxis={"tickfont": {"size": 8}},
-        xaxis_title="% change (branch vs main)",
+        xaxis={"title": {"text": "% change (branch vs main)"}, "range": rng},
         margin={"l": 340},
     )
     return fig
