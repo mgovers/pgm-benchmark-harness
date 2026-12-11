@@ -73,7 +73,7 @@ def _campaign_block(name: str, s: stats.Settings) -> dict:
     if not (paths.RESULTS / name / "results.sqlite").exists():
         return {
             "name": name,
-            "compiler": name,
+            "compiler": "",  # unknown until the campaign has started (its builds are recorded then)
             "cases": 0,
             "pruned": 0,
             "passes": 0,
@@ -151,11 +151,18 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
     rows = []
     for b in blocks:
         pp = " / ".join(f"{k}" for k in b["per_pass"]) or "–"
+        started = b["cases"] > 0
+        label = (
+            f"<b>{html.escape(b['compiler'])}</b><br><span class=small>{html.escape(b['name'])}</span>"
+            if b["compiler"]
+            else f"<b>{html.escape(b['name'])}</b>"
+        )
+        passes = f"{b['full_passes']} of {b['passes']}" if started else "–"
+        per_pass = f"{pp} <span style='color:var(--muted)'>of {b['cases'] - b['pruned']}</span>" if started else "–"
         rows.append(
-            f"<tr><td style='text-align:left'><b>{html.escape(b['compiler'])}</b><br>"
-            f"<span class=small>{html.escape(b['name'])}</span></td>"
-            f"<td>{b['full_passes']} of {b['passes'] or '–'}</td>"
-            f"<td class=small>{pp} <span style='color:var(--muted)'>of {b['cases'] - b['pruned']}</span></td>"
+            f"<tr><td style='text-align:left'>{label}</td>"
+            f"<td>{passes}</td>"
+            f"<td class=small>{per_pass}</td>"
             f"<td>{b['adaptive_trials'] or ''}</td>"
             f"<td class=small style='text-align:left'>{html.escape(b['state'])}</td>"
             f"<td class=small>{html.escape(b['aa'] or '')}</td>"
@@ -185,9 +192,12 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
     with_data = [b for b in blocks if b["glance"] is not None]
     if with_data:
         groups = glance_order({k for b in with_data for k in b["glance"].index})
+        labels = [b["compiler"] for b in with_data]
         head = "".join(
             f"<th>{html.escape(b['compiler'])}<br><span class=small>"
-            f"{int(b['glance']['cases'].sum())} cases{', prelim.' if b['prelim'] else ''}</span></th>"
+            # the same compiler twice (e.g. two generations of the branch): also name the campaign
+            + (f"{html.escape(b['name'])}<br>" if labels.count(b["compiler"]) > 1 else "")
+            + f"{int(b['glance']['cases'].sum())} cases{', prelim.' if b['prelim'] else ''}</span></th>"
             for b in with_data
         )
         body = []
