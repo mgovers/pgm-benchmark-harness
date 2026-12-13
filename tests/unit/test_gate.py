@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pandas as pd
 import pytest
 from synth import make_campaign
 
 from pgmbench import cli, paths
+from pgmbench import plan as P
 from pgmbench.analysis import gate as G
 
 
@@ -69,4 +73,121 @@ def test_gate_command(tree) -> None:
     assert e.value.code == 0
     with pytest.raises(SystemExit) as e:
         cli.main(["gate", "c"])
+    assert e.value.code == 1
+
+
+def test_hint_needs_raw_and_corrected(tree, capsys: pytest.CaptureFixture[str]) -> None:
+    # the control copy runs 2% fast: corrected = raw + 2%. se / init (raw 0) are hints of the control's offset only
+    make_campaign("off", trials=1, control=True, control_offset=-0.02)
+    t = G.gate_table("off")
+    assert {"raw_mean", "raw_se", "raw_z", "case_ids"} <= set(t.columns)
+    se = t[(t["sym"] == "sym") & (t["group"] == "se") & (t["dim"] == "all")].iloc[0]
+    assert se["raw_mean"] == pytest.approx(0.0, abs=0.003) and se["mean"] == pytest.approx(0.02, abs=0.003)
+    assert se["mean"] == pytest.approx(se["raw_mean"] - se["aa_mean"])
+    assert G.gate(["off"]) == 1  # pf.newton_raphson: raw +6%, corrected +8%
+    out = capsys.readouterr().out
+    assert "corrected only" in out and "raw change" in out and "corrected" in out
+    data = json.loads((paths.RESULTS / "off" / "gate.json").read_text(encoding="utf-8"))
+    assert data["rows"] and {r["group"] for r in data["rows"]} == {"pf"}
+    assert all(r["subset"] == "method=newton_raphson" for r in data["rows"])
+    assert data["case_ids"] == sorted({c for r in data["rows"] for c in r["case_ids"]})
+    assert all(c.startswith("pf.newton_raphson.") for c in data["case_ids"])
+    # the control copy runs 6% slow: pf.newton_raphson corrected ~0, raw +6% -> "raw only", no hint
+    make_campaign("slowctl", trials=1, control=True, control_offset=0.06)
+    assert G.gate(["slowctl"]) == 0
+    out = capsys.readouterr().out
+    assert "raw only" in out and "REGRESSION HINT" not in out
+    assert json.loads((paths.RESULTS / "slowctl" / "gate.json").read_text(encoding="utf-8"))["rows"] == []
+
+
+def test_no_control_raw_is_corrected(tree) -> None:
+    make_campaign("nc", trials=2)
+    t = G.gate_table("nc")
+    assert (t["raw_mean"] == t["mean"]).all() and (t["raw_z"] == t["z"]).all()
+    assert G.evaluate("nc").code == 1  # pf.newton_raphson +6%
+
+
+def _confirm(tmp_path: Path, name: str = "orig", **kw) -> dict:
+    make_campaign(name, trials=1, control=True)
+    assert G.gate([name]) == 1
+    f, n = G.write_confirm_plan(name, tmp_path)
+    assert f == tmp_path / f"{name}-confirm.toml" and f.read_bytes().count(b"\r") == 0
+    raw = P.load_plan(str(f)).raw
+    assert n == len(raw["plan"]["case_ids"]) > 0
+    return raw
+
+
+def test_confirm_plan(tree, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    raw = _confirm(tmp_path)
+    gate_data = json.loads((paths.RESULTS / "orig" / "gate.json").read_text(encoding="utf-8"))
+    p = P.plan_from_raw(raw)
+    assert (p.name, p.passes, p.adaptive, p.confirm_of) == ("orig-confirm", 5, False, "orig")
+    assert p.case_ids == gate_data["case_ids"]
+    assert [r["case_ids"] for r in p.confirm_rows or []] == [r["case_ids"] for r in gate_data["rows"]]
+    # the original's frozen plan otherwise: the same case specs and measurement settings
+    orig = P.plan_from_raw(G.load("orig").meta["plan"])
+    assert all(getattr(p, k) == getattr(orig, k) for k in G.MEASURE_KEYS) and p.dims == orig.dims
+    assert P.expand(p) == [c for c in P.expand(orig) if c["id"] in set(p.case_ids or [])]
+    # a .toml path and other passes; CLI
+    f, _ = G.write_confirm_plan("orig", tmp_path / "x" / "c.toml", passes=7)
+    assert P.load_plan(str(f)).passes == 7
+    cli.main(["confirm-plan", "orig", "--out", str(tmp_path / "y")])
+    assert "orig-confirm.toml: " in capsys.readouterr().out
+    # errors: no gate.json yet, no hints, a confirm campaign itself
+    make_campaign("fresh", trials=1)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["confirm-plan", "fresh", "--out", str(tmp_path)])
+    assert e.value.code == 2 and "run `pgmbench gate fresh` first" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="no regression hints"):
+        G.confirm_raw(raw, {"campaign": "x", "rows": []})
+    with pytest.raises(ValueError, match="is a confirm campaign itself"):
+        G.confirm_raw(raw, {"campaign": "x", "confirm_of": "orig", "rows": [{}]})
+
+
+def test_confirm_gate(tree, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    raw = _confirm(tmp_path)
+    capsys.readouterr()
+    # the regression is real: it persists on the confirm trials (pooled with the original's: same builds, plan)
+    make_campaign("orig-confirm", raw=raw, trials=3, control=True, errors=False)
+    assert G.gate(["orig-confirm"]) == 1
+    out = capsys.readouterr().out
+    assert "Confirm gate: the hint rows of orig" in out and "PERSISTS" in out and "pooled" in out
+    data = json.loads((paths.RESULTS / "orig-confirm" / "gate.json").read_text(encoding="utf-8"))
+    assert data["confirm_of"] == "orig" and data["pooled_with_original"] and data["basis"] == "confirm"
+    assert len(data["rows"]) == len(raw["plan"]["confirm_rows"]) and data["case_ids"] == raw["plan"]["case_ids"]
+    r = data["checked"][0]
+    assert r["status"] == "persists" and r["confirm"]["n"] == r["original"]["n"]
+    assert r["pooled"]["mean"] == pytest.approx(r["confirm"]["mean"], abs=0.005)
+    # gone with more data: no effect in the confirm trials. Pooled with the one original trial it still shows
+    make_campaign("gone", raw=raw, trials=3, control=True, errors=False, effect=lambda c: (0.0, 0.002))
+    assert G.gate(["gone"]) == 0
+    out = capsys.readouterr().out
+    assert "0 hint(s) persist, 0 unresolved (too few cases)" in out and "disappeared with more data" in out
+    assert G.evaluate("gone", pooled=True).code == 1
+    assert "pooled data decides" in G.evaluate("gone", pooled=True).text
+    # too few usable cases: unresolved, the chain must stop
+    res = G.evaluate("gone", min_cases=1000)
+    assert res.code == 1 and "(too few cases)" in res.text and res.data["rows"][0]["status"] == "too few cases"
+    # not poolable: other measurement settings, other builds, missing original -> confirm trials only
+    other = {**raw, "plan": {**raw["plan"], "reps": 5}}
+    make_campaign("other", raw=other, trials=3, control=True, errors=False)
+    res = G.evaluate("other", pooled=True)
+    assert "not pooled with orig: measurement settings differ (reps)" in res.text
+    assert res.data["basis"] == "confirm" and not res.data["pooled_with_original"] and res.code == 1
+    meta = G.load("orig-confirm").meta
+    assert G.poolable(meta, {**meta, "build_key": {}}) == "the builds differ"
+    assert G.poolable(meta, {**meta, "harness": {}}) == "the worker / generator code differs"
+    lost = {**raw, "plan": {**raw["plan"], "confirm_of": "nowhere"}}
+    make_campaign("lost", raw=lost, trials=3, control=True, errors=False)
+    assert "original campaign nowhere not found: confirm trials only" in G.evaluate("lost").text
+
+
+def test_gate_command_pooled(tree, tmp_path: Path) -> None:
+    raw = _confirm(tmp_path)
+    make_campaign("gone", raw=raw, trials=3, control=True, errors=False, effect=lambda c: (0.0, 0.002))
+    with pytest.raises(SystemExit) as e:
+        cli.main(["gate", "gone"])
+    assert e.value.code == 0
+    with pytest.raises(SystemExit) as e:
+        cli.main(["gate", "gone", "--pooled"])
     assert e.value.code == 1

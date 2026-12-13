@@ -20,10 +20,11 @@ median repetition exceeds ``max_rep_seconds`` is kept as a boundary case, and ev
 
 ``cost_min`` also drops the cheap cases, so plans with adjacent (cost_min, cost_budget] tiers split the search
 space into disjoint stages; a few ``sentinels`` per (calc, method, symmetric) from the tiers above give an early
-look at larger cases.
+look at larger cases. ``case_ids`` keeps only the listed cases (applied last): a *confirm* campaign
+(``pgmbench confirm-plan``) re-measures the cases of a gate's regression hints with more trials.
 
-A plan can extend another one (``extends = "full"`` in ``[plan]``): the child's ``[plan]``, ``[dims]`` and
-``[methods]`` keys replace the base's, table by table. ``Plan.raw`` is the merged result, so a campaign's frozen
+A plan can extend another one (``extends = "full"`` in ``[plan]``; a bare name is looked up next to the child,
+then in ``configs/``): the child's ``[plan]``, ``[dims]`` and ``[methods]`` keys replace the base's, table by table. ``Plan.raw`` is the merged result, so a campaign's frozen
 snapshot never depends on the base file.
 
 When a campaign is created, the expanded case list is frozen into its database; resumes run exactly that
@@ -79,6 +80,9 @@ PLAN_KEYS = (
     "max_trials",
     "target_ci",
     "adaptive_max_cost",
+    "case_ids",
+    "confirm_of",
+    "confirm_rows",
 )
 ORDERS = ("abba", "random")
 
@@ -122,6 +126,12 @@ class Plan:
     max_trials: int = 12
     target_ci: float = 0.02
     adaptive_max_cost: float = 2e6  # estimated us per rep above which a case gets no extra trials
+    # only these cases (applied after cost tiers and sentinels; default None: all)
+    case_ids: list[str] | None = None
+    # confirm campaign (`pgmbench confirm-plan`): the campaign whose gate hints it re-measures, and those hint rows
+    # (group, subset, original values, case ids). Only `pgmbench gate` reads them; they do not change the cases.
+    confirm_of: str | None = None
+    confirm_rows: list[dict] | None = None
     dims: dict = field(default_factory=dict)
     methods: dict = field(default_factory=lambda: dict(ALL_METHODS))
     raw: dict = field(default_factory=dict)
@@ -194,6 +204,12 @@ def _apply(plan: Plan, raw: dict) -> Plan:
         raise ValueError("sentinels must be an integer >= 0")
     if plan.sentinel_max_cost is not None and plan.sentinel_max_cost < plan.cost_budget:
         raise ValueError("sentinel_max_cost must be >= cost_budget")
+    if plan.case_ids is not None and (
+        not isinstance(plan.case_ids, list) or not plan.case_ids or not all(isinstance(c, str) for c in plan.case_ids)
+    ):
+        raise ValueError("case_ids must be a non-empty list of case ids")
+    if plan.confirm_rows is not None and (not plan.confirm_of or not isinstance(plan.confirm_rows, list)):
+        raise ValueError("confirm_rows must be a list and needs confirm_of (the campaign it confirms)")
     if plan.core_reps not in (0,) and plan.core_reps < 3:
         raise ValueError("core_reps must be 0 or >= 3")
     if plan.order == "abba" and (plan.reps % 2 == 0 or (plan.core_reps and plan.core_reps % 2 == 0)):
@@ -208,10 +224,13 @@ def _apply(plan: Plan, raw: dict) -> Plan:
 
 
 def _read_raw(name_or_path: str, folder: Path, seen: tuple[Path, ...] = ()) -> dict:
-    """A plan file as a dict, with its `extends` chain merged in (a bare name is looked up in `folder`)."""
+    """A plan file as a dict, with its `extends` chain merged in (a bare name is looked up in `folder`, then in
+    configs/, so that a generated plan elsewhere can extend a shipped one)."""
     p = Path(name_or_path)
     if not p.suffix:
         p = folder / f"{name_or_path}.toml"
+        if not p.exists():
+            p = paths.CONFIGS / f"{name_or_path}.toml"
     if not p.exists():
         raise FileNotFoundError(f"plan {name_or_path!r} not found ({p})")
     if p.resolve() in seen:
@@ -327,7 +346,49 @@ def expand(plan: Plan) -> list[dict]:
                 above[c["id"]] = c
     if plan.sentinels:
         cases.update({c["id"]: c for c in pick_sentinels(plan, list(above.values()))})
+    if plan.case_ids is not None:
+        missing = sorted(set(plan.case_ids) - cases.keys())
+        if missing:
+            raise ValueError(f"case_ids not in the plan's cases: {', '.join(missing[:5])}{' ...' * (len(missing) > 5)}")
+        keep = set(plan.case_ids)
+        cases = {k: c for k, c in cases.items() if k in keep}
     return sorted(cases.values(), key=lambda c: (c["cost"], c["id"]))
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return json.dumps(v)  # a JSON string is a valid TOML basic string
+    if isinstance(v, int | float):
+        return repr(v)  # TOML spells inf / nan like Python
+    if isinstance(v, list):
+        items = [_toml_value(x) for x in v]
+        if len(items) > 8:
+            return "[\n" + "".join(f"  {x},\n" for x in items) + "]"
+        return "[" + ", ".join(items) + "]"
+    raise TypeError(f"cannot write {type(v).__name__} to a plan file")
+
+
+def plan_toml(raw: dict) -> str:
+    """A plan snapshot (``Plan.raw``) as TOML text that loads back to the same dict. A list of tables in a table
+    (``confirm_rows``) becomes an array of tables; None values are left out."""
+    lines: list[str] = []
+    arrays: list[tuple[str, list[dict]]] = []
+    for table, body in raw.items():
+        lines.append(f"[{table}]")
+        for k, v in body.items():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                arrays.append((f"{table}.{k}", v))
+            elif v is not None:
+                lines.append(f"{k} = {_toml_value(v)}")
+        lines.append("")
+    for key, items in arrays:
+        for item in items:
+            lines.append(f"[[{key}]]")
+            lines += [f"{k} = {_toml_value(v)}" for k, v in item.items() if v is not None]
+            lines.append("")
+    return "\n".join(lines)
 
 
 def pick_sentinels(plan: Plan, candidates: list[dict]) -> list[dict]:
@@ -392,7 +453,8 @@ def describe_plan(name: str) -> None:
     if plan.cost_min:
         tier = f"cost tier ({plan.cost_min:g}, {plan.cost_budget:g}]"
     sent = f" ({len(cases) - n_sent} + {n_sent} sentinels up to {plan.sentinel_max_cost:g})" if n_sent else ""
-    print(f"{len(cases)} cases after {tier} us/rep{sent}")
+    only = ", case_ids filter" if plan.case_ids is not None else ""
+    print(f"{len(cases)} cases after {tier} us/rep{sent}{only}")
     by: dict = {}
     for c in cases:
         k = (c["calc"], c["method"], "sym" if c["symmetric"] else "asym")

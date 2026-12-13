@@ -130,13 +130,31 @@ def main(argv: list[str] | None = None) -> None:
 
     p_gate = sub.add_parser(
         "gate",
-        help="fail-fast check between stages: exit 1 on hints of a regression (branch vs main, minus the "
-        "internal A/A control); a hint to investigate, not a verdict. Writes results/<campaign>/gate.txt",
+        help="fail-fast check between stages: exit 1 on hints of a regression (branch vs main both raw and minus "
+        "the internal A/A control); a hint to investigate, not a verdict. Writes results/<campaign>/gate.txt and "
+        "gate.json (the hint rows and their cases). On a confirm campaign: exit 1 if a hint persists",
     )
     p_gate.add_argument("campaign", nargs="+", help="campaign name(s)")
     p_gate.add_argument("--threshold", type=float, default=0.01, help="change that counts (0.01 = 1%%)")
     p_gate.add_argument("--z", type=float, default=3.0, help="z = mean / SE a hint needs")
     p_gate.add_argument("--min-cases", type=int, default=5, help="cases a row needs")
+    p_gate.add_argument(
+        "--pooled",
+        action="store_true",
+        help="confirm campaigns: decide on the confirm trials pooled with the original's (default: the confirm "
+        "trials alone, independent of the data that raised the hint)",
+    )
+
+    p_conf = sub.add_parser(
+        "confirm-plan",
+        help="write the plan of a confirm campaign from results/<campaign>/gate.json: the campaign's frozen plan "
+        "restricted to the cases of its hint rows, with more passes",
+    )
+    p_conf.add_argument("campaign")
+    p_conf.add_argument(
+        "--out", type=Path, required=True, help="plan file (.toml) or folder (<folder>/<campaign>-confirm.toml)"
+    )
+    p_conf.add_argument("--passes", type=int, default=5, help="fixed passes (no adaptive phase)")
 
     p_ov = sub.add_parser(
         "overview",
@@ -238,7 +256,18 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "gate":
         from pgmbench.analysis.gate import gate
 
-        raise SystemExit(gate(args.campaign, threshold=args.threshold, z=args.z, min_cases=args.min_cases))
+        raise SystemExit(
+            gate(args.campaign, threshold=args.threshold, z=args.z, min_cases=args.min_cases, pooled=args.pooled)
+        )
+    elif args.command == "confirm-plan":
+        from pgmbench.analysis.gate import write_confirm_plan
+
+        try:
+            plan_file, n_cases = write_confirm_plan(args.campaign, args.out, args.passes)
+        except (FileNotFoundError, ValueError) as e:
+            print(f"confirm-plan: {e}")
+            raise SystemExit(2) from None
+        print(f"{plan_file}: {n_cases} case(s)")
     elif args.command == "overview":
         from pgmbench import sysinfo
         from pgmbench.analysis.overview import build_overview

@@ -73,6 +73,11 @@ def test_plan_from_raw_roundtrip(tmp_path: Path) -> None:
         ({"sentinels": -1}, "sentinels must be an integer"),
         ({"sentinels": 1.5}, "sentinels must be an integer"),
         ({"cost_budget": 1e5, "sentinel_max_cost": 1e4}, "sentinel_max_cost must be >= cost_budget"),
+        ({"case_ids": []}, "case_ids must be a non-empty list"),
+        ({"case_ids": "pf.x"}, "case_ids must be a non-empty list"),
+        ({"case_ids": [1]}, "case_ids must be a non-empty list"),
+        ({"confirm_rows": ["x"]}, "needs confirm_of"),
+        ({"confirm_of": "c", "confirm_rows": "x"}, "confirm_rows must be a list"),
     ],
 )
 def test_plan_validation(tmp_path: Path, plan_kw: dict, msg: str) -> None:
@@ -302,3 +307,62 @@ def test_describe_tiers_and_sentinels(capsys: pytest.CaptureFixture[str]) -> Non
     assert "sentinels up to 3e+06)" in out and "pf.linear.sym" in out and "+ 2 sentinels" in out
     P.describe_plan("sym-2")
     assert "cost tier (20000, 300000]" in capsys.readouterr().out
+
+
+def test_case_ids_filter_last(tmp_path: Path) -> None:
+    dims = {**SMALL_DIMS, "n_nodes": [10, 100, 1000, 10000]}
+    kw = {"cost_budget": 2e3, "sentinels": 1, "sentinel_max_cost": 1e5}
+    full = P.expand(P.load_plan(str(write_plan(tmp_path, "all", kw, dims))))
+    sentinel = next(c["id"] for c in full if c.get("sentinel"))
+    pick = [full[0]["id"], sentinel]
+    p = P.load_plan(str(write_plan(tmp_path, "few", {**kw, "case_ids": pick}, dims)))
+    assert p.case_ids == pick
+    cases = P.expand(p)
+    assert cases == [c for c in full if c["id"] in pick]  # the same case dicts, sentinel flag included
+    assert P.expand(P.plan_from_raw(p.raw)) == cases  # frozen in the snapshot like every other key
+    bad = P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "case_ids": [*pick, *(f"nope{i}" for i in range(6))]}})
+    with pytest.raises(ValueError, match=r"case_ids not in the plan's cases: nope0, .* \.\.\."):
+        P.expand(bad)
+    with pytest.raises(ValueError, match="nope0$"):
+        P.expand(P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "case_ids": ["nope0"]}}))
+    # default: no filter (every existing plan expands as before)
+    assert P.Plan(name="x").case_ids is None
+
+
+def test_extends_falls_back_to_configs(tmp_path: Path) -> None:
+    f = tmp_path / "gen" / "child.toml"
+    f.parent.mkdir()
+    f.write_text('[plan]\nextends = "sym-1"\npasses = 5\n', encoding="utf-8")
+    p = P.load_plan(str(f))
+    assert (p.name, p.reps, p.passes, p.cost_budget) == ("child", 10, 5, 2e4)  # sym-1 extends full in configs/
+    assert p.dims == P.load_plan("sym-1").dims
+
+
+def test_plan_toml_roundtrip() -> None:
+    import tomllib
+
+    raw: dict = {
+        "plan": {
+            "name": "x",
+            "reps": 3,
+            "cooldown_s": 0.05,
+            "control": True,
+            "stop_at": None,
+            "case_ids": [f"c{i}" for i in range(12)],
+            "confirm_rows": [{"group": "pf", "mean": 0.01, "se": float("inf"), "case_ids": ["c1", "c2"]}],
+        },
+        "dims": {"batch": ["init", "single", 10], "load_scale": [1.0, 20.0]},
+        "methods": {"pf": ["linear"]},
+    }
+    text = P.plan_toml(raw)
+    assert "[[plan.confirm_rows]]" in text and "stop_at" not in text
+    back = tomllib.loads(text)
+    assert back == {**raw, "plan": {k: v for k, v in raw["plan"].items() if v is not None}}
+    with pytest.raises(TypeError, match="cannot write dict"):
+        P.plan_toml({"plan": {"x": {"nested": 1}}})
+
+
+def test_describe_case_ids(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cid = P.expand(P.load_plan(str(write_plan(tmp_path, "all", {}))))[0]["id"]
+    P.describe_plan(str(write_plan(tmp_path, "one", {"case_ids": [cid]})))
+    assert "1 cases after cost budget 5e+06 us/rep, case_ids filter" in capsys.readouterr().out

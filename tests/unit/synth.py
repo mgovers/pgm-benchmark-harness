@@ -129,8 +129,16 @@ def make_campaign(
     running: bool = False,
     noisy_reps: bool = True,
     seed: int = 1,
+    plan_kw: dict | None = None,
+    control_offset: float = 0.0,
+    effect: Any = None,
+    raw: dict | None = None,
 ) -> Path:
-    raw = plan_raw(name, dims, aa=aa, control=control, **({"order": "random"} if control else {}))
+    """`plan_kw`: extra plan keys; `control_offset`: log offset of the control slot (a file copy's own offset);
+    `effect`: case -> (log-ratio, SD) instead of `effect_of`; `raw`: the plan snapshot instead of `plan_raw`'s."""
+    raw = raw or plan_raw(
+        name, dims, aa=aa, control=control, **({"order": "random"} if control else {}), **(plan_kw or {})
+    )
     plan = plan_from_raw(raw)
     cases = expand(plan)
     db = paths.RESULTS / name / "results.sqlite"
@@ -195,11 +203,11 @@ def make_campaign(
 
     for p in range(trials):
         for c in cases:
-            eff, sd = effect_of(c)
+            eff, sd = (effect or effect_of)(c)
             base = c["cost"] * 1e-6
             trial_eff = {"main": 0.0, "branch": eff + rng.gauss(0, sd)}
             if control:
-                trial_eff["control"] = rng.gauss(0, 0.002)
+                trial_eff["control"] = control_offset + rng.gauss(0, 0.002)
             ms, cm = [], []
             seq = 0
             for kind in ("plain", "core") if core else ("plain",):

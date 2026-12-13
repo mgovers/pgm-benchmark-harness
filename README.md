@@ -185,19 +185,43 @@ equal slices of the group's cost range: an early look at how a result extends to
 
 `results/run-staged.sh` (from PowerShell: `results/run-staged.ps1`) runs, per stage and for all compilers:
 pass 1, then passes 2 and 3, then the adaptive phase, each followed by `pgmbench gate` on the stage's four
-campaigns; a hint stops the chain. After each step `results/_overview/staged.html` shows the current stage.
+campaigns. A hint first gets a *confirm* round (below); the chain stops only if a hint persists. After each step
+`results/_overview/staged.html` shows the current stage.
 
 ```powershell
 uv run pgmbench gate stg-sym-1-msvc-1 stg-sym-1-gcc-1 [--threshold 0.01] [--z 3] [--min-cases 5]
 ```
 
-The gate takes per case d = ln(A/B ratio) − ln(A/A ratio) (control vs main of the same trials; the A/B ratio
-alone without a control), from one trial per case on. Per (sym/asym, calc) group, with model construction as its
-own group `init`, and per value of method, topology, n_nodes, batch and load_scale (≥ `min-cases` cases), it
-shows the mean change ± SE and z = mean / SE. A **regression hint** is a change above `threshold` at z ≥ `z`
-(exit code 1); an A/A change of that size is an **A/A drift** warning (environment suspect, not failing). The
-output also goes to `results/<campaign>/gate.txt`. It is a hint to investigate, not a verdict: within one pass
-the per-case SE misses run-wide offsets (about 2% between two identical runs), so z is optimistic.
+The gate takes per case the raw change ln(A/B ratio) and, with an internal control, the A/A change ln(A/A ratio)
+(control vs main of the same trials) and the corrected change raw − A/A (without a control corrected = raw), from
+one trial per case on. Per (sym/asym, calc) group, with model construction as its own group `init`, and per value
+of method, topology, n_nodes, batch and load_scale (≥ `min-cases` cases), it shows the three mean changes ± SE and
+their z = mean / SE. A **regression hint** needs *both* the raw and the corrected change above `threshold`, each
+at z ≥ `z` (exit code 1): on cheap cases each file copy of a build carries its own offset of ~1–2% (the A/A
+control copy of one campaign ran ~1.5% slow, of another ~0.9% fast), so a corrected change alone can be the
+control's offset; rows where only one of the two passes are marked `corrected only` / `raw only` (not
+failing). An A/A change of that size is an **A/A drift** warning (environment suspect, not failing). The output
+also goes to `results/<campaign>/gate.txt`, the hint rows (group, subset, values, case ids) and the union of
+their cases to `results/<campaign>/gate.json`. It is a hint to investigate, not a verdict: within one pass the
+per-case SE misses run-wide offsets (about 2% between two identical runs), so z is optimistic.
+
+**Confirm round.** `pgmbench confirm-plan <campaign> --out <file-or-folder> [--passes 5]` writes a plan from the
+campaign's gate.json: the campaign's frozen plan (same cases, seed and measurement settings), restricted with
+`case_ids` to the cases of the hint rows, 5 fixed passes and no adaptive phase, with the rows to re-check
+(`confirm_of`, `confirm_rows`). `case_ids` is a plan key of its own (applied last, after cost tiers and
+sentinels; default: all cases). `pgmbench gate` on such a confirm campaign re-evaluates exactly those rows on
+exactly their cases and reports per row the original, the confirm and the pooled value (the original's and the
+confirm's trials concatenated per case, only if both used the same builds, worker code and measurement
+settings): a row **persists** if raw and corrected are still both above the threshold at z ≥ `z`, else it
+**disappeared with more data**; too few usable cases counts as unresolved. By default the confirm trials alone
+decide (independent of the data that raised the hint, so no selection bias); `--pooled` lets the pooled data
+decide. Exit code 1 if a row persists or is unresolved.
+
+In the chain, on a gate hint the stage's flagged campaigns each get a confirm campaign
+`stg-<stage>-<compiler>-1-confirm-<step>` (same baseline / candidate), run to completion and gated; the chain
+stops only if a hint persists there, else it logs "hints disappeared with more data" and continues. A hint that
+was investigated and is accepted: `touch results/gate-ok/<stage>-<step>`. A bare `extends` name is looked up
+next to the plan file, then in `configs/`.
 
 ### Other toolchains and commits (variants)
 
