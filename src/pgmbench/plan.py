@@ -75,6 +75,7 @@ PLAN_KEYS = (
     "candidate",
     "control",
     "control_env",
+    "copies",
     "order",
     "adaptive",
     "max_trials",
@@ -115,6 +116,9 @@ class Plan:
     # env for the control slot (default: <baseline>-aa copy; WSL: the baseline itself). "copy": the <baseline>-aa
     # file copy also on WSL, where it is not the default so that existing campaigns resume unchanged
     control_env: str | None = None
+    # copy rotation: every slot rotates over `copies` byte-identical file copies of its build's env (see
+    # copy_schedule); 1 = no rotation (each slot runs one env, as in campaigns from before this key)
+    copies: int = 1
     # rep order within a trial: "abba" (legacy: alternating pairs) or "random" (a fresh seeded random permutation
     # of the slots per round: no fixed pattern a branch predictor / cache / frequency governor can lock on to)
     order: str = "abba"
@@ -147,7 +151,14 @@ class Plan:
     @property
     def slot_envs(self) -> dict[str, str]:
         """Measurement slot -> variant build. Slots keep their names ('main' = baseline, 'branch' =
-        candidate, 'control' = baseline again) so the analysis is identical for every pairing."""
+        candidate, 'control' = baseline again) so the analysis is identical for every pairing. With copy
+        rotation (copies > 1) the variant itself (its trials run on its file copies, see slot_pools): the control
+        and an A/A campaign's second slot share the baseline's copies, an explicit control_env has its own."""
+        if self.copies > 1:
+            out = {"main": self.baseline, "branch": self.baseline if self.aa else self.candidate}
+            if self.control:
+                out["control"] = self.baseline if self.control_env in (None, "copy") else self.control_env
+            return out
         out = {"main": self.baseline, "branch": f"{self.baseline}-aa" if self.aa else self.candidate}
         if self.control:
             if self.control_env == "copy":
@@ -155,6 +166,56 @@ class Plan:
             else:
                 out["control"] = self.control_env or default_control_env(self.baseline)
         return out
+
+    @property
+    def slot_pools(self) -> dict[str, list[str]]:
+        """Slot -> the envs its trials rotate over: copies > 1: <variant>-c1 .. <variant>-c<copies> (file copies,
+        build.ensure_copy_env; the variant's own env is not used, so every env is a separate copy-mode install);
+        copies = 1: its one env."""
+        if self.copies == 1:
+            return {s: [e] for s, e in self.slot_envs.items()}
+        from pgmbench.build import copy_env_name
+
+        return {s: [copy_env_name(v, i) for i in range(1, self.copies + 1)] for s, v in self.slot_envs.items()}
+
+    @property
+    def worker_envs(self) -> dict[str, str]:
+        """Worker id -> env, one persistent worker process each. copies = 1: one per slot (id = slot; a WSL
+        control on the baseline env still gets its own process). copies > 1: one per env of the pools (id = env),
+        serving whichever slot copy_schedule assigns to it in a trial."""
+        if self.copies == 1:
+            return self.slot_envs
+        return {e: e for pool in self.slot_pools.values() for e in pool}
+
+    def copy_schedule(self, case_id: str, pass_idx: int) -> dict[str, int]:
+        """Slot -> index into slot_pools[slot] in the trial (case_id, pass_idx): copy (pass_idx + shift) mod copies,
+        with a seeded shift per (case, variant pool); slots sharing a pool (main and the control, or both slots of an
+        A/A campaign) get distinct shifts, so they are never on the same copy in a trial. Over any `copies`
+        consecutive passes of a case every slot visits each of its copies exactly once (balanced), and the shifts
+        differ between cases, so copy offsets average out of the slot means instead of becoming a fixed slot bias.
+
+        Schema-free record: the trials table has no column for the copy, so the analysis recomputes it with this
+        function from the campaign's frozen plan (stats.copy_offsets). Changing it changes the meaning of the trials
+        of existing copy-rotation campaigns: keep it as it is (or version it by a new plan key)."""
+        k = self.copies
+        if k == 1:
+            return dict.fromkeys(self.slots, 0)
+        rng = random.Random(f"{self.seed}-{case_id}-copies")
+        by_variant: dict[str, list[str]] = {}
+        for slot, variant in self.slot_envs.items():
+            by_variant.setdefault(variant, []).append(slot)
+        out: dict[str, int] = {}
+        for slots in by_variant.values():
+            for slot, shift in zip(slots, rng.sample(range(k), len(slots))):
+                out[slot] = (pass_idx + shift) % k
+        return {s: out[s] for s in self.slots}
+
+    def trial_workers(self, case_id: str, pass_idx: int) -> dict[str, str]:
+        """Slot -> worker id (a key of worker_envs) in the trial (case_id, pass_idx)."""
+        if self.copies == 1:
+            return {s: s for s in self.slots}
+        pools = self.slot_pools
+        return {s: pools[s][i] for s, i in self.copy_schedule(case_id, pass_idx).items()}
 
 
 def default_control_env(baseline: str) -> str:
@@ -188,6 +249,8 @@ def _apply(plan: Plan, raw: dict) -> Plan:
         raise ValueError("aa (whole-campaign A/A) and control (internal A/A slot) exclude each other")
     if plan.control_env not in (None, "copy"):
         check_variant_name(plan.control_env)
+    if isinstance(plan.copies, bool) or not isinstance(plan.copies, int) or plan.copies < 1:
+        raise ValueError("copies must be an integer >= 1")
     if plan.order not in ORDERS:
         raise ValueError(f"order must be one of {ORDERS}")
     if plan.control and plan.order != "random":

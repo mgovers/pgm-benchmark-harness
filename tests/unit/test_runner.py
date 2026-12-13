@@ -691,3 +691,50 @@ def test_unpinned_host_cooldown_and_runtime_meta(
         assert {"machine", "harness_git", "builds"} <= set(s.get_meta("repro"))
     finally:
         s.close()
+
+
+def test_copy_rotation(script: Script, tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    """copies = 3 with a control: 3 file copies per variant (control and main share the baseline's), one worker per
+    copy, each trial on the copies Plan.trial_workers names; builds / build key / runtime describe the variants."""
+    ensured: list[tuple[str, str]] = []
+
+    def fake_copy(variant: str, name: str) -> dict:
+        ensured.append((variant, name))
+        return write_build_info(name, sha=("b" if variant == "branch" else "a") * 40)
+
+    monkeypatch.setattr(runner, "ensure_copy_env", fake_copy)
+    monkeypatch.setattr(runner, "ensure_aa_env", lambda b: pytest.fail("no -aa env with copy rotation"))
+    active: list[dict] = []
+    monkeypatch.setattr(runner, "_write_active", active.append)
+    prepared: list[tuple[str, str]] = []
+
+    def on_call(w: FakeWorker, msg: dict) -> None:
+        if msg["cmd"] == "prepare":
+            prepared.append((w.variant, msg["case"]["id"]))
+
+    script.on_call = on_call
+    dims = {**SMALL_DIMS, "n_nodes": [10, 20], "batch": ["single"]}
+    pf = plan_file(tree, passes=3, control=True, order="random", copies=3, dims=dims)
+    st = run(Runner(), "rot", pf)
+    assert st["state"] == "finished" and st["copies"] == 3
+    assert st["slots"] == {"main": "main", "branch": "branch", "control": "main"}
+    copies = [(v, f"{v}-c{i}") for v in ("main", "branch") for i in (1, 2, 3)]
+    assert ensured == copies  # each copy once, though main and control share them
+    assert {w.env for w in FakeWorker.instances} == {c for _, c in copies} and len(FakeWorker.instances) == 6
+    assert set(active[0]) == {c for _, c in copies}
+    plan = load_plan(pf)
+    s = db("rot")
+    try:
+        assert {k: b["env"] for k, b in s.get_meta("builds").items()} == st["slots"]
+        assert s.get_meta("build_key")["branch"]["sha"] == "b" * 40
+        assert set(s.get_meta("runtime")) == {"main", "branch", "control"}
+        order = s.db.execute("SELECT case_id, pass_idx FROM trials ORDER BY trial_id").fetchall()
+    finally:
+        s.close()
+    assert len(order) == 3 * len(expand(plan))
+    # every trial prepared exactly the workers of its schedule, in slot order
+    expected = [(w, cid) for cid, p in order for w in plan.trial_workers(cid, p).values()]
+    assert prepared == expected
+    script.on_call = None
+    run(Runner(), "rot", None)  # resume: the copies are checked again
+    assert ensured == copies * 2

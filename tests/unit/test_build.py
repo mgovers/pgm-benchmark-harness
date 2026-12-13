@@ -150,9 +150,16 @@ def test_parse_define_errors(text: str) -> None:
 def test_check_variant_name() -> None:
     B.check_variant_name("main-gcc_2.x")
     B.check_variant_name("main-aa", allow_aa=True)
-    for bad in ("", "-x", "a/b", "a..b", "a b", 3, "main-aa"):
+    B.check_variant_name("main-clangcl")  # '-c' followed by letters is not a copy suffix
+    for bad in ("", "-x", "a/b", "a..b", "a b", 3, "main-aa", "main-c1", "branch-gcc-c12"):
         with pytest.raises(ValueError):
             B.check_variant_name(bad)  # type: ignore[arg-type]
+
+
+def test_copy_names() -> None:
+    assert B.copy_env_name("main-gcc", 2) == "main-gcc-c2"
+    assert B.copy_base("main-gcc-c2") == "main-gcc" and B.copy_base("main-aa") == "main"
+    assert B.copy_base("main-clangcl") == "main-clangcl" and B.copy_base("branch") == "branch"
 
 
 def test_variants_in_use(tree) -> None:
@@ -334,6 +341,9 @@ def test_build_refused_while_in_use(repo: Path, run: Run, configs: Path, tree) -
     B.ACTIVE_FILE.write_text(json.dumps({"pid": os.getpid(), "envs": ["v1-aa"]}))
     with pytest.raises(RuntimeError, match="used by the campaign that is running now"):
         B.build_variant("v1", "main", repo)
+    B.ACTIVE_FILE.write_text(json.dumps({"pid": os.getpid(), "envs": ["main", "v1-c3"]}))  # a rotation copy
+    with pytest.raises(RuntimeError, match="used by the campaign that is running now"):
+        B.build_variant("v1", "main", repo)
 
 
 WSL_LOG = """@@compiler=g++-16 (Homebrew GCC 16.1) 16.1
@@ -447,8 +457,50 @@ def test_ensure_aa_env_wsl(run: Run, tree, monkeypatch: pytest.MonkeyPatch) -> N
     p = paths.build_info_path("main-gcc-aa")
     p.write_text(json.dumps({**json.loads(p.read_text()), "wheel_sha256": "old"}))
     state["rc"] = 1
-    with pytest.raises(RuntimeError, match="WSL A/A copy failed"):
+    with pytest.raises(RuntimeError, match="WSL file copy failed"):
         B.ensure_aa_env("main-gcc")
+
+
+def test_ensure_copy_env(run: Run, tree) -> None:
+    """Rotation copies: the same mechanism as the A/A copy, under any name; build key fields equal the variant's."""
+    base = _baseline_env()
+    infos = [B.ensure_copy_env("main", B.copy_env_name("main", i)) for i in (1, 2)]
+    assert [i["variant"] for i in infos] == ["main-c1", "main-c2"]
+    assert all(i["copy_of"] == "main" and i["link_mode"] == "copy" for i in infos)
+    assert all((i["sha"], i["wheel_sha256"]) == (base["sha"], base["wheel_sha256"]) for i in infos)
+    installs = [c for c in run.calls if c[:3] == ["uv", "pip", "install"]]
+    assert len(installs) == 2 and all("copy" in c and "numpy==2.5.5" in c for c in installs)
+    assert str(paths.env_python("main-c2")) in installs[1]
+    n = len(run.calls)
+    assert B.ensure_copy_env("main", "main-c1")["variant"] == "main-c1"  # reused
+    assert len(run.calls) == n
+
+
+def test_ensure_copy_env_wsl(run: Run, tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts: list[str] = []
+
+    def fake_wsl_run(script: str, log: Path | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
+        scripts.append(script)
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(B, "wsl_run", fake_wsl_run)
+    write_build_info(
+        "branch-gcc",
+        platform="wsl",
+        sha="b" * 40,
+        wheel="w.whl",
+        wheel_sha256="abc",
+        env_root="/home/u/pgmbench/envs/branch-gcc",
+        python_path="/home/u/pgmbench/envs/branch-gcc/bin/python",
+        wsl_home="/home/u",
+    )
+    info = B.ensure_copy_env("branch-gcc", "branch-gcc-c3")
+    assert info["env_root"] == "/home/u/pgmbench/envs/branch-gcc-c3" and info["copy_of"] == "branch-gcc"
+    assert info["python_path"] == "/home/u/pgmbench/envs/branch-gcc-c3/bin/python" and info["sha"] == "b" * 40
+    assert "--link-mode copy" in scripts[0] and "/home/u/pgmbench/builds/branch-gcc/dist/w.whl" in scripts[0]
+    assert (paths.BUILDS / "branch-gcc-c3").is_dir()  # its log folder
+    B.ensure_copy_env("branch-gcc", "branch-gcc-c3")  # reused: only the `test -x` check
+    assert len(scripts) == 2 and scripts[1].startswith("test -x")
 
 
 def test_ensure_aa_env_failures(run: Run, tree) -> None:

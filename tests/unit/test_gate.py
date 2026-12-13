@@ -17,6 +17,7 @@ from synth import make_campaign
 from pgmbench import cli, paths
 from pgmbench import plan as P
 from pgmbench.analysis import gate as G
+from pgmbench.analysis.load import load as load_campaign
 
 
 def test_regression_hint_with_control(tree, capsys: pytest.CaptureFixture[str]) -> None:
@@ -211,3 +212,37 @@ def test_gate_command_pooled(tree, tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as e:
         cli.main(["gate", "gone", "--pooled", "--margin", "0.01"])
     assert e.value.code == 1
+
+
+ENV_OFFSETS = {"main-c1": 0.02, "main-c3": -0.02, "branch-c1": 0.01, "branch-c2": -0.01}
+
+
+def test_copy_rotation_widens_row_se(tree, capsys: pytest.CaptureFixture[str]) -> None:
+    """copies > 1: every row's SE^2 gains the common copy-offset variance (raw and corrected; A/A: 0, control and
+    main share their copies); without rotation nothing is added."""
+    make_campaign("rot", trials=3, control=True, plan_kw={"copies": 3}, env_offsets=ENV_OFFSETS)
+    camp = load_campaign("rot")
+    extra = G.copy_vars([camp])
+    assert extra["aa"] == 0.0 and extra["raw"] == pytest.approx((0.02**2 + 0.01**2) / 3, rel=0.3)
+    assert extra["d"] == pytest.approx(extra["raw"], rel=0.3)
+    t = G.gate_table("rot")
+    t0 = G.rows_table(G.case_values([camp]))
+    m = t.merge(t0, on=["sym", "group", "dim", "value"], suffixes=("", "_0"))
+    assert len(m) == len(t)
+    assert (m["raw_se"] ** 2).tolist() == pytest.approx((m["raw_se_0"] ** 2 + extra["raw"]).tolist())
+    assert (m["se"] ** 2).tolist() == pytest.approx((m["se_0"] ** 2 + extra["d"]).tolist())
+    assert m["aa_se"].tolist() == pytest.approx(m["aa_se_0"].tolist())
+    G.gate(["rot"])
+    assert "copy rotation: each SE includes" in capsys.readouterr().out
+    data = json.loads((paths.RESULTS / "rot" / "gate.json").read_text(encoding="utf-8"))
+    assert data["copy_se"]["raw"] == pytest.approx(math.sqrt(extra["raw"]))
+    make_campaign("rot2", trials=3, plan_kw={"copies": 3}, env_offsets=ENV_OFFSETS)  # no control: corrected = raw
+    e2 = G.copy_vars([load_campaign("rot2")])
+    assert e2["d"] == e2["raw"] > 0 and e2["aa"] == 0.0
+    make_campaign("plain", trials=3, control=True)
+    assert G.copy_vars([load_campaign("plain")]) == {"raw": 0.0, "aa": 0.0, "d": 0.0}
+    assert G._copy_note({"raw": 0.0, "aa": 0.0, "d": 0.0}) == []
+    # a different number of copies measures differently: not pooled
+    assert G.poolable(camp.meta, camp.meta) is None
+    other = {**camp.meta, "plan": {**camp.meta["plan"], "plan": {**camp.meta["plan"]["plan"], "copies": 2}}}
+    assert "copies" in (G.poolable(camp.meta, other) or "")

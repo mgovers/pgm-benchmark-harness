@@ -278,3 +278,66 @@ def test_planned_trials_without_reps(tree) -> None:
     camp = L.load("e")
     pt = S.planned_trials(camp, S.Settings(), [("branch", "main")], 0.02, 9)
     assert (pt["planned"] == 9).all() and pt["pooled_sd"].isna().all()
+
+
+# ------------------------------------------------------------------ copy rotation
+OFFSETS = {"main-c1": 0.02, "main-c2": 0.0, "main-c3": -0.02, "branch-c1": 0.01, "branch-c2": -0.01, "branch-c3": 0.0}
+
+
+def test_copy_offsets_recovers_known_offsets(tree) -> None:
+    """A synthetic rotation campaign with known per-copy offsets: the fit finds them per slot (main and the control
+    run on the same copies, so they see the same offsets), and their spread; the A/B means stay unbiased."""
+    make_campaign("rot", control=True, plan_kw={"copies": 3}, env_offsets=OFFSETS, mismatches=False, errors=False)
+    camp = L.load("rot")
+    s = S.Settings()
+    off, spread = S.copy_offsets(camp, s)
+    got = off.set_index("env")
+    for slot in ("main", "control", "branch"):
+        g = off[off["slot"] == slot]
+        assert len(g) == 3 and g["offset_pct"].sum() == pytest.approx(0, abs=1e-9)  # relative to the slot mean
+        assert (g["se_pct"] < 0.2).all() and (g["cases"] == g["cases"].iloc[0]).all()
+    for env, o in OFFSETS.items():
+        rows = got.loc[[env]]
+        assert rows["offset_pct"].to_numpy() == pytest.approx([100 * o] * len(rows), abs=0.15)
+    sd = spread.set_index("slot")["sd_pct"]
+    assert sd["main"] == pytest.approx(2.0, abs=0.2) and sd["control"] == pytest.approx(2.0, abs=0.2)
+    assert sd["branch"] == pytest.approx(1.0, abs=0.2)
+    var = S.copy_bias_var(camp, s, ("branch", "main"), spread)
+    assert var == pytest.approx((0.02**2 + 0.01**2) / 3, rel=0.25)
+    assert S.copy_bias_var(camp, s, ("branch", "main")) == pytest.approx(var)  # spread computed on demand
+    assert S.copy_bias_var(camp, s, ("control", "main"), spread) == 0.0  # same copies: the pool mean cancels
+    assert S.copy_bias_var(camp, s, ("branch", "nope"), spread) == 0.0
+    assert S.copy_bias_var(camp, s, ("branch", "main"), pd.DataFrame()) == 0.0
+    # balanced rotation: the per-case A/B ratios are not shifted by the copy offsets
+    ct = S.case_table(camp, s)[0].set_index("case_id")
+    lin = ct[(ct["method"] == "linear") & ~ct.index.str.contains("n10.bsingle")]
+    assert np.exp(np.log(lin["ratio"]).mean()) == pytest.approx(0.94, abs=0.002)
+    # the core-metric reps rotate the same way
+    assert not S.copy_offsets(camp, dataclasses.replace(s, metric="core"))[0].empty
+
+
+def test_copy_offsets_without_rotation_or_data(tree) -> None:
+    make_campaign("plain", control=True)
+    camp = L.load("plain")
+    s = S.Settings()
+    assert S.copy_offsets(camp, s)[0].empty and S.copy_bias_var(camp, s, ("branch", "main")) == 0.0
+    make_campaign("few", plan_kw={"copies": 3}, trials=2)  # 2 of 3 copies per case: no complete rotation yet
+    few = L.load("few")
+    assert S.copy_offsets(few, s)[0].empty and S.copy_bias_var(few, s, ("branch", "main")) == 0.0
+    make_campaign("none", plan_kw={"copies": 3}, trials=0)
+    assert S.copy_offsets(L.load("none"), s)[0].empty
+    assert S.copy_bias_var(L.Campaign("x", {}, *[pd.DataFrame()] * 8), s, ("branch", "main")) == 0.0
+
+
+def test_extra_variance_widens_aggregates(tree) -> None:
+    s = S.Settings()
+    base = S.summarize([0.01, 0.012, 0.011, 0.009], s)
+    wide = S.summarize([0.01, 0.012, 0.011, 0.009], s, extra_var=0.01**2)
+    assert wide["ratio"] == base["ratio"] and wide["ci90_hi"] > base["ci90_hi"] and wide["p_regression"] > 0.01
+    make_campaign("d")
+    ct = S.case_table(L.load("d"), s)[0]
+    d0, d1 = S.dimension_table(ct, s), S.dimension_table(ct, s, 0.02**2)
+    assert (d1["ci90_hi"] / d1["ci90_lo"] > d0["ci90_hi"] / d0["ci90_lo"]).all()
+    c = pd.DataFrame({"ratio": [1.004, 1.005, 1.006, 1.005, 1.004], "low_n": False, "verdict": "equivalent"})
+    c["ci90_lo"], c["ci90_hi"] = c["ratio"] * 0.998, c["ratio"] * 1.002
+    assert S.aa_bias(c, s)["status"] == "shift" and S.aa_bias(c, s, 0.01**2)["status"] == "ok"

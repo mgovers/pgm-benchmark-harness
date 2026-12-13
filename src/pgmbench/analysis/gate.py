@@ -22,6 +22,12 @@ persists and the chain stops.
 
 This is a hint to investigate, not a verdict: within a single pass the per-case SE misses run-wide offsets
 (~2% seen between two identical runs), so z is too optimistic. The report has the verdicts.
+
+Copy rotation (plan key ``copies`` > 1): a row's SE is the SD across its cases / sqrt(n), which cannot see an
+offset common to all cases. The mean offset of each slot's k file copies is one (stats.copy_bias_var), so it is
+added in quadrature: SE^2 = SD^2 / n + var_copies, with var_copies per value (raw: branch vs main, A/A: control vs
+main = 0 as they share their copies, corrected: branch vs control). Without rotation nothing is added (the offset
+of a single copy is not estimable from the data).
 """
 
 from __future__ import annotations
@@ -58,6 +64,7 @@ MEASURE_KEYS = (
     "candidate",
     "control",
     "control_env",
+    "copies",
     "order",
 )
 HEADER = (
@@ -78,10 +85,10 @@ S = stats.Settings(preliminary=True)
 Z90 = 1.645  # one-sided 90% normal quantile: upper bound of a row's mean change in the confirm round
 
 
-def _row(x: np.ndarray) -> tuple[float, float, float]:
-    """(mean, SE, z) of log values."""
+def _row(x: np.ndarray, extra_var: float = 0.0) -> tuple[float, float, float]:
+    """(mean, SE, z) of log values; `extra_var`: variance of an offset common to all values, added to SE^2."""
     m = float(np.mean(x))
-    se = max(float(np.std(x, ddof=1)) / math.sqrt(len(x)), 1e-12) if len(x) > 1 else math.inf
+    se = max(math.sqrt(float(np.var(x, ddof=1)) / len(x) + extra_var), 1e-12) if len(x) > 1 else math.inf
     return m, se, m / se
 
 
@@ -133,17 +140,36 @@ def case_values(camps: list[Campaign]) -> pd.DataFrame:
     return c
 
 
-def _stats(g: pd.DataFrame) -> dict:
+def copy_vars(camps: list[Campaign]) -> dict[str, float]:
+    """Common copy-offset variance (log^2, stats.copy_bias_var) of each per-case value: raw (branch vs main), aa
+    (control vs main) and d (corrected: branch vs control; raw without a control). The largest over `camps` (pooled
+    campaigns run the same plan); all 0 without copy rotation."""
+    out = {"raw": 0.0, "aa": 0.0, "d": 0.0}
+    for camp in camps:
+        spread = stats.copy_offsets(camp, S)[1]
+        has_control = "control" in (camp.meta.get("builds") or {})
+        pairs = {"raw": ("branch", "main"), "aa": ("control", "main"), "d": ("branch", "control")}
+        if not has_control:
+            pairs["d"] = pairs["raw"]
+        for key, pair in pairs.items():
+            out[key] = max(out[key], stats.copy_bias_var(camp, S, pair, spread))
+    return out
+
+
+def _stats(g: pd.DataFrame, extra: dict[str, float] | None = None) -> dict:
+    """(n, mean / se / z) of the corrected (d), raw and A/A values of the cases `g`; `extra`: copy_vars."""
+    extra = extra or {}
     row: dict = {"n": len(g)}
-    row["mean"], row["se"], row["z"] = _row(g["d"].to_numpy())
-    row["raw_mean"], row["raw_se"], row["raw_z"] = _row(g["raw"].to_numpy())
+    row["mean"], row["se"], row["z"] = _row(g["d"].to_numpy(), extra.get("d", 0.0))
+    row["raw_mean"], row["raw_se"], row["raw_z"] = _row(g["raw"].to_numpy(), extra.get("raw", 0.0))
     if "aa" in g:
-        row["aa_mean"], row["aa_se"], row["aa_z"] = _row(g["aa"].to_numpy())
+        row["aa_mean"], row["aa_se"], row["aa_z"] = _row(g["aa"].to_numpy(), extra.get("aa", 0.0))
     return row
 
 
-def rows_table(c: pd.DataFrame, min_cases: int = 5) -> pd.DataFrame:
-    """One row per (group, dimension, value) of the per-case values (`case_values`), with the row's case ids."""
+def rows_table(c: pd.DataFrame, min_cases: int = 5, extra: dict[str, float] | None = None) -> pd.DataFrame:
+    """One row per (group, dimension, value) of the per-case values (`case_values`), with the row's case ids.
+    `extra`: copy_vars of the campaign(s), added to every row's SE^2."""
     if c.empty:
         return pd.DataFrame()
     rows = []
@@ -153,7 +179,14 @@ def rows_table(c: pd.DataFrame, min_cases: int = 5) -> pd.DataFrame:
             if len(gg) < min_cases:
                 continue
             rows.append(
-                {"sym": sym, "group": grp, "dim": dim, "value": str(val), **_stats(gg), "case_ids": sorted(gg.index)}
+                {
+                    "sym": sym,
+                    "group": grp,
+                    "dim": dim,
+                    "value": str(val),
+                    **_stats(gg, extra),
+                    "case_ids": sorted(gg.index),
+                }
             )
     return pd.DataFrame(rows)
 
@@ -161,7 +194,8 @@ def rows_table(c: pd.DataFrame, min_cases: int = 5) -> pd.DataFrame:
 def gate_table(campaign: str, min_cases: int = 5) -> pd.DataFrame:
     """One row per (group, dimension, value): corrected change (mean / se / z), raw A/B change (raw_*) and, with
     a control, the A/A change (aa_*)."""
-    return rows_table(case_values([load(campaign)]), min_cases)
+    camp = load(campaign)
+    return rows_table(case_values([camp]), min_cases, copy_vars([camp]))
 
 
 def ub90(mean: float, se: float | None) -> float:
@@ -237,8 +271,10 @@ def evaluate(
         data["margin"] = margin
         return _evaluate_confirm(camp, data, f"ub90 < margin {100 * margin:g}%, >= {min_cases} cases per row", pooled)
     lines = [f"== {name}", HEADER, ""]
-    t = rows_table(case_values([camp]), min_cases)
-    data.update(rows=[], case_ids=[], drift=0)
+    extra = copy_vars([camp])
+    lines += _copy_note(extra)
+    t = rows_table(case_values([camp]), min_cases, extra)
+    data.update(rows=[], case_ids=[], drift=0, copy_se={k: math.sqrt(v) for k, v in extra.items()})
     if t.empty:
         lines.append("no usable cases yet")
         return GateResult("\n".join(lines) + "\n", data, 0)
@@ -266,6 +302,13 @@ def evaluate(
     return GateResult("\n".join(lines) + "\n", data, 1 if hints else 0)
 
 
+def _copy_note(extra: dict[str, float]) -> list[str]:
+    if not any(extra.values()):
+        return []
+    se = ", ".join(f"{k} ±{100 * math.sqrt(v):.2f}%" for k, v in extra.items() if k != "aa" or v)
+    return [f"copy rotation: each SE includes the common offset of the slots' file-copy means ({se})", ""]
+
+
 def poolable(a: dict, b: dict) -> str | None:
     """None if the trials of the campaigns with meta `a` and `b` measure the same thing (same builds, worker code
     and measurement settings), else the reason why not."""
@@ -282,7 +325,7 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
     margin, min_cases = data["margin"], data["min_cases"]
     plan = camp.meta["plan"]["plan"]
     orig_name, orig_rows = plan["confirm_of"], plan.get("confirm_rows") or []
-    own = case_values([camp])
+    own, extra = case_values([camp]), {"confirm": copy_vars([camp])}
     both, note = None, ""
     try:
         orig = load(orig_name)
@@ -292,12 +335,14 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
         why = poolable(orig.meta, camp.meta)
         if why is None:
             both = case_values([orig, camp])
+            extra["pooled"] = copy_vars([orig, camp])
         else:
             note = f"not pooled with {orig_name}: {why}"
     basis = "pooled" if pooled and both is not None else "confirm"
     lines = [f"== {camp.name}", CONFIRM_HEADER.format(orig=orig_name, basis=f"{basis} data"), ""]
     if note:
         lines += [note, ""]
+    lines += _copy_note(extra[basis])
     lines.append(
         f"{'group':12} {'subset':24} {'':9} {'raw change':>16} {'z':>6} {'ub90':>7}  {'corrected':>16} {'z':>6}"
         f" {'ub90':>7} {'n':>5}  result"
@@ -310,7 +355,7 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
         for label, c in (("confirm", own), ("pooled", both)):
             sub = c[c.index.isin(ids)] if c is not None and not c.empty else None
             if sub is not None and len(sub) >= min_cases:
-                st = _stats(sub)
+                st = _stats(sub, extra[label])
                 st["raw_ub90"], st["ub90"] = ub90(st["raw_mean"], st["raw_se"]), ub90(st["mean"], st["se"])
                 res[label] = {k: _clean(v) for k, v in st.items()}
         decide = res.get(basis)

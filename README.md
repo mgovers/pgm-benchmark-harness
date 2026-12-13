@@ -165,6 +165,36 @@ The report header lists the slots with their roles, the order mode and the adapt
 uv run pgmbench serve --start full-gcc-1 --plan full --baseline main-gcc --candidate branch-gcc --exit-when-done
 ```
 
+### Copy rotation (`copies = k`; `configs/sym-1r.toml` etc.)
+
+Each separate file copy of a build carries its own persistent timing offset on cheap cases, up to about ±2%
+(layout / physical page placement of the shared library): MSVC's `main-aa` control ran ~2.4% slower than `main`
+in almost every group of one campaign, clang-cl's main copy ~1% in another. With one env per slot that offset is a
+fixed slot bias that neither branch/main nor the A/A-corrected value can tell from an effect. With `copies = k`
+(default 1: one env per slot, exactly as before) every slot's trials cycle over k byte-identical file copies of
+its build's env, `<variant>-c1` .. `<variant>-c<k>` (the variant's own env is not used, so every slot env is a
+separate `--link-mode copy` install, like `-aa`). They are created (or reused while valid) when a campaign is
+created or resumed, on Windows and in WSL, and verified byte-identical; their build info is the variant's, so the
+campaign's `builds` / `build_key` still describe the variants. One persistent worker runs per copy (2k
+processes, idle ones just wait), and each trial uses one copy per slot:
+
+* trial (case, pass p) puts a slot on copy (p + shift) mod k, the shift seeded per case and build; main and the
+  control share the baseline's copies with distinct shifts, so they are never on the same copy in a trial. Over k
+  consecutive passes every slot visits each copy exactly once, and the shifts differ between cases;
+* nothing new is stored: the analysis recomputes the copy of every trial from the frozen plan
+  (`Plan.copy_schedule`, which therefore must not change for existing campaigns);
+* the report's *File copies* section shows per slot the mean log time offset of each copy relative to the slot
+  mean (trial and case effects removed, pooled over cases, ± SE) and the copy-to-copy SD (`copy_offsets.csv`);
+* uncertainty: per case, trials on different copies differ by the copy offsets, so the per-case SE already
+  includes the copy variation. The mean offset of a slot's k copies remains, common to all cases (variance
+  SD² / k per slot): it is added to the SE of the cross-case aggregates (report dimension rows and A/A bias
+  check, gate rows: raw and corrected). In the A/A ratio it cancels, as main and control average over the same
+  copies. Per-case verdicts do not include it.
+
+`sym-1r`, `sym-2r`, `sym-3r` and `asymr` are the stage plans with `copies = 3`: the 3 base passes then visit
+every copy once per case. Cost: 2 x 3 copy envs per pairing (about 50 MB each on Windows, created in seconds
+from the uv cache) and 6 worker processes instead of 3.
+
 ### Staged, fail-fast runs (`configs/sym-*.toml`, `configs/asym.toml`)
 
 A full overview takes days for all compilers; an issue (a regression, a setup bias) should show after minutes.

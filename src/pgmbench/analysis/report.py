@@ -626,8 +626,9 @@ def glance_section(ct: pd.DataFrame, ct_aa: pd.DataFrame | None, s: stats.Settin
     return f"<h2>At a glance</h2><table class=tbl><thead>{head}</thead><tbody>{''.join(rows)}</tbody></table>" + note
 
 
-def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
-    """Internal A/A: control vs main (both the baseline build, separate processes) in the same trials as A/B."""
+def control_section(camp: Campaign, s: stats.Settings, out_dir: Path, spread: pd.DataFrame | None = None) -> str:
+    """Internal A/A: control vs main (both the baseline build, separate processes) in the same trials as A/B.
+    `spread`: copy_offsets' copy-to-copy SD per slot (copy rotation), for the cross-case bias check's SE."""
 
     ct_aa = _aa_table(camp, s)
     out = [
@@ -641,7 +642,7 @@ def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
     ]
     if ct_aa.empty:
         return "".join(out) + "<p><i>no A/A trials yet</i></p>"
-    bias = stats.aa_bias(ct_aa, s)
+    bias = stats.aa_bias(ct_aa, s, stats.copy_bias_var(camp, s, ("control", "main"), spread))
     if bias.get("status") == "ok":
         out.append(
             f"<p><b>No significant A/A shift</b> over {bias['cases']} cases: mean A/A ratio "
@@ -703,6 +704,47 @@ def control_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> str:
     aa.to_csv(out_dir / "aa_summary.csv", index=False)
     ct_aa.to_csv(out_dir / "aa_cases.csv", index=False)
     return "".join(out)
+
+
+def copies_section(camp: Campaign, s: stats.Settings, out_dir: Path) -> tuple[str, pd.DataFrame]:
+    """Copy rotation (plan key copies > 1): per slot and file copy the mean log time offset relative to the slot
+    mean (pooled over cases, +-SE), the copy-to-copy SD per slot, and what enters the aggregates' SE. Returns
+    (html, spread) ("" and an empty frame without rotation)."""
+    off, spread = stats.copy_offsets(camp, s)
+    if off.empty:
+        return "", spread
+    k = int(spread["copies"].max())
+    v_ab = stats.copy_bias_var(camp, s, s.pair, spread)
+    v_aa = stats.copy_bias_var(camp, s, ("control", "main"), spread)
+    has_control = "control" in set(off["slot"])
+    out = [
+        f"<h2>File copies &mdash; copy rotation over {k} copies per build</h2>"
+        "<p class=small>Every slot's trials cycle over byte-identical file copies of its build's env (balanced per "
+        "case, never main and control on the same copy), so the persistent timing offset of a single copy "
+        "averages out instead of biasing a slot. Offset = mean ln(time) of the slot's trials on that copy relative "
+        "to the slot's mean, with trial and case effects removed, averaged over the cases that visited every copy "
+        "(± SE across them); SD = copy-to-copy SD estimated from the offsets (minus their noise). Per-case SEs "
+        "include the copy variation within a case; the mean offset of a slot's copies is common to all cases "
+        "(variance SD² / copies) and is added to the SE of the cross-case aggregates"
+        + f": ±{100 * np.sqrt(v_ab):.2f}% for A/B"
+        + (
+            f", ±{100 * np.sqrt(v_aa):.2f}% for A/A" + (" (control and main share their copies)" if not v_aa else "")
+            if has_control
+            else ""
+        )
+        + ".</p>"
+    ]
+    tab = off.pivot(index="slot", columns="copy", values="offset_pct")
+    se = off.pivot(index="slot", columns="copy", values="se_pct")
+    env = off.pivot(index="slot", columns="copy", values="env")
+    cells = tab.copy().astype(object)
+    for c in tab.columns:
+        cells[c] = [f"{env.at[r, c]}: {tab.at[r, c]:+.2f}% (±{se.at[r, c]:.2f})" for r in tab.index]
+    cells.columns = [f"copy {c + 1}" for c in tab.columns]
+    cells["copy-to-copy SD"] = spread.set_index("slot")["sd_pct"].reindex(cells.index).map(lambda v: f"{v:.2f}%")
+    out.append(_table(cells.reset_index()))
+    off.to_csv(out_dir / "copy_offsets.csv", index=False)
+    return "".join(out), spread
 
 
 # ------------------------------------------------------------------ significance tables
@@ -1027,6 +1069,11 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
     parts.append(
         "<p class=small>Slots: "
         + " &middot; ".join(f"<b>{html.escape(v)}</b> = {html.escape(role.get(v, v))}" for v in builds)
+        + (
+            f" &middot; <b>copy rotation</b> over {plan_raw['copies']} file copies per build"
+            if int(plan_raw.get("copies", 1)) > 1
+            else ""
+        )
         + f" &middot; rep order within a trial: <b>{order}</b>"
         + (
             " (independent random permutation of the slots per round)"
@@ -1089,9 +1136,12 @@ def build_report(campaign: str, s: stats.Settings, out: Path | None = None) -> P
         f"<code>analysis{suffix}/</code>).</p>"
     )
 
-    dims = stats.dimension_table(ct, s) if len(ct) else pd.DataFrame()
+    copies_html, spread = copies_section(camp, s, out_dir)
+    v_ab = stats.copy_bias_var(camp, s, s.pair, spread)  # common copy offset: into the aggregates' SE
+    dims = stats.dimension_table(ct, s, v_ab) if len(ct) else pd.DataFrame()
     if has_control:
-        parts.append(control_section(camp, s, out_dir))
+        parts.append(control_section(camp, s, out_dir, spread))
+    parts.append(copies_html)
     parts.append(significance_section(camp, ct, dims, s))
 
     a, d = f"{100 * s.alpha:g}%", f"{100 * s.margin:g}%"

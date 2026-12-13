@@ -17,6 +17,10 @@ Design choices to suppress noise from other Windows processes rather than wait f
   hit all variants nearly equally;
 * internal A/A control (``control = true``): a third slot runs the baseline build in its own process in every
   trial; its ratio to the baseline slot measures the bias of the setup itself, checked after every pass;
+* copy rotation (``copies = k``): each slot's trials rotate over k byte-identical file copies of its build's env
+  (one persistent worker per copy, see Plan.copy_schedule), so the timing offset of a single file copy (layout /
+  physical page placement of the shared library, up to ~2% on cheap cases) averages out instead of becoming a
+  fixed slot bias;
 * adaptive trials (``adaptive = true``): after the base passes, every case gets the number of trials its cost
   bucket needs for a CI half-width of ``target_ci`` (spread pooled over the bucket's cases and over A/B and
   A/A; see stats.planned_trials), cheapest first. Never the direction of an effect, the comparison, or (to a
@@ -53,6 +57,7 @@ from pgmbench.build import (
     aa_env_name,
     check_variant_name,
     ensure_aa_env,
+    ensure_copy_env,
     load_build_infos,
     to_wsl_path,
     wsl_distro,
@@ -132,7 +137,7 @@ class Worker:
     effort, see sysinfo)."""
 
     def __init__(self, variant: str, bench_cpu: int | None, env: str | None = None, own_group: bool = False):
-        self.variant = variant  # measurement slot (main / branch)
+        self.variant = variant  # worker id: the measurement slot (main / branch), with copy rotation its env
         self.env = env or variant  # build whose venv runs in this slot (A/A: the baseline in both)
         self.bench_cpu = bench_cpu
         self.info = load_build_infos([self.env])[self.env]
@@ -407,8 +412,7 @@ class Runner:
             busy_check(new_plan)
             slot_envs = new_plan.slot_envs
             slots = new_plan.slots
-            if new_plan.aa or (new_plan.control and slot_envs["control"] == aa_env_name(new_plan.baseline)):
-                ensure_aa_env(new_plan.baseline)
+            _ensure_copies(new_plan)
         else:
             peek = Store(db_path, read_only=True)
             try:
@@ -418,10 +422,7 @@ class Runner:
             stored_plan_obj = plan_from_raw(stored) if stored else Plan(name="?")
             slot_envs = stored_plan_obj.slot_envs
             slots = stored_plan_obj.slots
-            if stored_plan_obj.aa or (
-                stored_plan_obj.control and slot_envs["control"] == aa_env_name(stored_plan_obj.baseline)
-            ):
-                ensure_aa_env(stored_plan_obj.baseline)
+            _ensure_copies(stored_plan_obj)
             if (
                 baseline is not None
                 and baseline != stored_plan_obj.baseline
@@ -500,15 +501,15 @@ class Runner:
             except Exception:  # noqa: BLE001, S110
                 pass
 
-    def _spawn(self, bench_cpu, slot_envs: dict[str, str], attempts: int = 3) -> dict:
-        """One worker per slot (in slot_envs order), all pinned to the benchmark CPU."""
+    def _spawn(self, bench_cpu, worker_envs: dict[str, str], attempts: int = 3) -> dict:
+        """One worker per entry of worker_envs (id -> env; Plan.worker_envs), all pinned to the benchmark CPU."""
         last: Exception | None = None
         for _ in range(attempts):
             for w in self.workers.values():
                 w.kill()
             self.workers = {}
             try:
-                self.workers = {v: Worker(v, bench_cpu, env, self.isolate_workers) for v, env in slot_envs.items()}
+                self.workers = {v: Worker(v, bench_cpu, env, self.isolate_workers) for v, env in worker_envs.items()}
                 hello = {v: w.hello() for v, w in self.workers.items()}
                 current = harness_fingerprint()  # also on every respawn: the code on disk may have changed
                 if any(h["worker_files"] != current for h in hello.values()) or any(
@@ -555,18 +556,20 @@ class Runner:
         session = store.start_session(stop_dt.isoformat() if stop_dt else None, host, bench_cpu)
         reason = "error"
         self._harness = harness_fingerprint()
-        _write_active(plan.slot_envs)
+        _write_active(plan.worker_envs)
         try:
-            hello = self._spawn(bench_cpu, plan.slot_envs)
+            hello = self._spawn(bench_cpu, plan.worker_envs)
             if store.get_meta("repro") is not None and store.get_meta("runtime") is None:  # new campaigns only
                 runtime_keys = ("python", "numpy_version", "pgm_version", "platform")
-                store.set_meta("runtime", {v: {k: h.get(k) for k in runtime_keys} for v, h in hello.items()})
+                first = {s: plan.slot_pools[s][0] if plan.copies > 1 else s for s in plan.slots}  # per slot
+                store.set_meta("runtime", {s: {k: hello[w].get(k) for k in runtime_keys} for s, w in first.items()})
             self._set(
                 state="running",
                 campaign=campaign,
                 plan=plan.name,
                 aa=plan.aa,
                 slots=plan.slot_envs,
+                copies=plan.copies,
                 order=plan.order,
                 adaptive=plan.adaptive,
                 aa_check=store.get_meta("aa_check"),
@@ -648,7 +651,7 @@ class Runner:
                         store.prune(case["id"], f"timeout: {e}"[:300])
                     elif crashes[case["id"]] >= 2:
                         store.prune(case["id"], f"crash: {e}"[:300])
-                    self._spawn(bench_cpu, plan.slot_envs)
+                    self._spawn(bench_cpu, plan.worker_envs)
                 self._set(**store.counts())
                 if plan.cooldown_s:
                     time.sleep(plan.cooldown_s)
@@ -690,7 +693,7 @@ class Runner:
                 store.prune(case["id"], f"timeout: {e}"[:300])
             elif crashes[case["id"]] >= 2:
                 store.prune(case["id"], f"crash: {e}"[:300])
-            self._spawn(bench_cpu, plan.slot_envs)
+            self._spawn(bench_cpu, plan.worker_envs)
         return None
 
     def _adaptive(self, store, plan, cases, session, bench_cpu, stop_dt, first_round: int) -> str:
@@ -762,12 +765,13 @@ class Runner:
             import dataclasses
 
             from pgmbench.analysis import load as aload
-            from pgmbench.analysis.stats import Settings, aa_bias, case_table
+            from pgmbench.analysis.stats import Settings, aa_bias, case_table, copy_bias_var
 
             s = Settings()
             camp = aload.load(store.path.parent.name)
             ct, _, _ = case_table(camp, dataclasses.replace(s, pair=("control", "main")))
-            res = aa_bias(ct, s) | {"at": now(), "trials": int((camp.trials["status"] == "complete").sum())}
+            extra = copy_bias_var(camp, s, ("control", "main"))
+            res = aa_bias(ct, s, extra) | {"at": now(), "trials": int((camp.trials["status"] == "complete").sum())}
         except Exception as e:  # noqa: BLE001 - a failing check must not stop the benchmark
             res = {"at": now(), "status": f"check failed: {type(e).__name__}: {e}"[:300]}
         store.set_meta("aa_check", res)
@@ -798,10 +802,10 @@ class Runner:
         if self.stop_mode == "immediate":
             raise Cancelled()
 
-    def _rep(self, variant: str, seq: int, rep: int, timeout: float, bench_cpu, core: bool) -> dict:
+    def _rep(self, worker: Worker, variant: str, seq: int, rep: int, timeout: float, bench_cpu, core: bool) -> dict:
         psutil.cpu_percent(percpu=True)
         t_start = now()
-        r = self.workers[variant].call({"cmd": "rep", "core": core}, timeout=timeout)
+        r = worker.call({"cmd": "rep", "core": core}, timeout=timeout)
         self._check_cancel()
         per = psutil.cpu_percent(percpu=True)
         others = [p for i, p in enumerate(per) if i != bench_cpu]
@@ -819,7 +823,9 @@ class Runner:
 
     def _trial(self, store: Store, plan: Plan, case: dict, pass_idx: int, session: int, bench_cpu):
         started = now()
-        fps = {v: w.call({"cmd": "prepare", "case": case}, timeout=900)["fingerprint"] for v, w in self.workers.items()}
+        # slot -> worker of this trial (copy rotation: the slot's copy for this trial; else the slot's own worker)
+        ws = {slot: self.workers[w] for slot, w in plan.trial_workers(case["id"], pass_idx).items()}
+        fps = {v: w.call({"cmd": "prepare", "case": case}, timeout=900)["fingerprint"] for v, w in ws.items()}
         self._check_cancel()
         trial = {
             "case_id": case["id"],
@@ -840,7 +846,7 @@ class Runner:
 
         rep_timeout = max(60.0, plan.max_rep_seconds * plan.rep_timeout_factor)
         if case["id"] not in store.validated():
-            for v, w in ((v, self.workers[v]) for v in VARIANTS):  # control = baseline build: not validated again
+            for v, w in ((v, ws[v]) for v in VARIANTS):  # control = baseline build: not validated again
                 val = w.call(
                     {"cmd": "validate", "samples": plan.validate_samples},
                     timeout=rep_timeout * (plan.validate_samples + 2),
@@ -853,7 +859,7 @@ class Runner:
 
         for k in range(plan.warmup):
             for v in rounds[k]:
-                self.workers[v].call({"cmd": "rep"}, timeout=rep_timeout)
+                ws[v].call({"cmd": "rep"}, timeout=rep_timeout)
                 self._check_cancel()
 
         ms: list[dict] = []
@@ -861,11 +867,11 @@ class Runner:
         seq = 0
         for rep in range(plan.reps):
             for v in rounds[plan.warmup + rep]:
-                ms.append(self._rep(v, seq, rep, rep_timeout, bench_cpu, core=False))
+                ms.append(self._rep(ws[v], v, seq, rep, rep_timeout, bench_cpu, core=False))
                 seq += 1
         for rep in range(plan.core_reps):
             for v in rounds[plan.warmup + plan.reps + rep]:
-                core.append(self._rep(v, seq, rep, rep_timeout, bench_cpu, core=True))
+                core.append(self._rep(ws[v], v, seq, rep, rep_timeout, bench_cpu, core=True))
                 seq += 1
 
         errors = {m["error"] for m in ms + core if m.get("error")}
@@ -935,11 +941,22 @@ def _trial_summary(case_id: str, ms: list[dict]) -> dict:
     return out
 
 
-def _write_active(slot_envs: dict) -> None:
+def _ensure_copies(plan: Plan) -> None:
+    """Create (or check, reusing valid ones) the file-copy envs the plan's slots run on: with copy rotation the
+    pools' <variant>-c<i>, else the <baseline>-aa copy of an A/A campaign or of a control that uses it."""
+    if plan.copies > 1:
+        pools = plan.slot_pools  # slots on the same variant share its copies: create each once
+        for variant, env in dict.fromkeys((plan.slot_envs[s], e) for s, pool in pools.items() for e in pool):
+            ensure_copy_env(variant, env)
+    elif plan.aa or (plan.control and plan.slot_envs["control"] == aa_env_name(plan.baseline)):
+        ensure_aa_env(plan.baseline)
+
+
+def _write_active(envs: dict) -> None:
     """Tell `pgmbench build` (another process) which envs are in use, so it refuses to replace them."""
     try:
         paths.RESULTS.mkdir(parents=True, exist_ok=True)
-        ACTIVE_FILE.write_text(json.dumps({"pid": os.getpid(), "envs": sorted(set(slot_envs.values()))}))
+        ACTIVE_FILE.write_text(json.dumps({"pid": os.getpid(), "envs": sorted(set(envs.values()))}))
     except OSError:
         pass
 

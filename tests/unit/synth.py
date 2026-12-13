@@ -133,9 +133,12 @@ def make_campaign(
     control_offset: float = 0.0,
     effect: Any = None,
     raw: dict | None = None,
+    env_offsets: dict[str, float] | None = None,
 ) -> Path:
     """`plan_kw`: extra plan keys; `control_offset`: log offset of the control slot (a file copy's own offset);
-    `effect`: case -> (log-ratio, SD) instead of `effect_of`; `raw`: the plan snapshot instead of `plan_raw`'s."""
+    `effect`: case -> (log-ratio, SD) instead of `effect_of`; `raw`: the plan snapshot instead of `plan_raw`'s;
+    `env_offsets`: env -> log offset of every rep run on it (copy rotation: the copy envs, e.g. "main-c2"; the env
+    of a slot in a trial comes from Plan.trial_workers, as in the runner)."""
     raw = raw or plan_raw(
         name, dims, aa=aa, control=control, **({"order": "random"} if control else {}), **(plan_kw or {})
     )
@@ -208,6 +211,10 @@ def make_campaign(
             trial_eff = {"main": 0.0, "branch": eff + rng.gauss(0, sd)}
             if control:
                 trial_eff["control"] = control_offset + rng.gauss(0, 0.002)
+            if env_offsets:
+                envs = plan.worker_envs
+                for slot, w in plan.trial_workers(c["id"], p).items():
+                    trial_eff[slot] += env_offsets.get(envs[w], 0.0)
             ms, cm = [], []
             seq = 0
             for kind in ("plain", "core") if core else ("plain",):

@@ -48,6 +48,21 @@ def test_full_report_with_control(tree) -> None:
     assert not out.with_suffix(".tmp").exists()
 
 
+def test_report_with_copy_rotation(tree) -> None:
+    offsets = {"main-c1": 0.02, "main-c3": -0.02, "branch-c2": 0.01}
+    make_campaign("rot", control=True, plan_kw={"copies": 3}, env_offsets=offsets)
+    html = _read(R.build_report("rot", S.Settings()))
+    assert "copy rotation</b> over 3 file copies" in html and "File copies" in html
+    assert "main-c1: +" in html and "for A/A (control and main share their copies)" in html
+    off = pd.read_csv(paths.RESULTS / "rot" / "analysis" / "copy_offsets.csv")
+    assert set(off["slot"]) == {"main", "branch", "control"} and len(off) == 9
+    make_campaign("rot2", plan_kw={"copies": 3}, env_offsets=offsets)  # without a control
+    html = _read(R.build_report("rot2", S.Settings()))
+    assert "File copies" in html and "for A/A" not in html
+    make_campaign("c0")
+    assert "File copies" not in _read(R.build_report("c0", S.Settings()))
+
+
 @pytest.mark.parametrize("metric", ["cycles", "core"])
 def test_other_metrics(tree, metric: str) -> None:
     make_campaign("c")

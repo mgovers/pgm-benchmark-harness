@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,9 @@ def test_plan_from_raw_roundtrip(tmp_path: Path) -> None:
         ({"case_ids": [1]}, "case_ids must be a non-empty list"),
         ({"confirm_rows": ["x"]}, "needs confirm_of"),
         ({"confirm_of": "c", "confirm_rows": "x"}, "confirm_rows must be a list"),
+        ({"copies": 0}, "copies must be an integer >= 1"),
+        ({"copies": 1.5}, "copies must be an integer >= 1"),
+        ({"copies": True}, "copies must be an integer >= 1"),
     ],
 )
 def test_plan_validation(tmp_path: Path, plan_kw: dict, msg: str) -> None:
@@ -366,3 +370,72 @@ def test_describe_case_ids(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     cid = P.expand(P.load_plan(str(write_plan(tmp_path, "all", {}))))[0]["id"]
     P.describe_plan(str(write_plan(tmp_path, "one", {"case_ids": [cid]})))
     assert "1 cases after cost budget 5e+06 us/rep, case_ids filter" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ copy rotation
+def test_copies_default_keeps_slots_and_workers(tmp_path: Path) -> None:
+    """copies = 1 (also: a snapshot from before the key existed) is exactly the old design: one env and one worker
+    per slot, worker id = slot, every trial on copy 0."""
+    raw = {"plan": {"name": "old", "control": True, "order": "random"}, "dims": SMALL_DIMS}
+    p = P.plan_from_raw(raw)
+    assert p.copies == 1 and "copies" not in p.raw["plan"]
+    assert p.worker_envs == p.slot_envs == {"main": "main", "branch": "branch", "control": "main-aa"}
+    assert p.slot_pools == {"main": ["main"], "branch": ["branch"], "control": ["main-aa"]}
+    assert p.trial_workers("c", 4) == {"main": "main", "branch": "branch", "control": "control"}
+    assert p.copy_schedule("c", 4) == {"main": 0, "branch": 0, "control": 0}
+
+
+def test_copies_pools(tmp_path: Path) -> None:
+    kw = {"control": True, "order": "random", "copies": 3, "baseline": "main-gcc", "candidate": "branch-gcc"}
+    p = P.load_plan(str(write_plan(tmp_path, "r", kw)))
+    assert p.raw["plan"]["copies"] == 3  # frozen in the snapshot
+    assert P.plan_from_raw(p.raw).copies == 3
+    # builds describe the variants; the control shares the baseline's copies
+    assert p.slot_envs == {"main": "main-gcc", "branch": "branch-gcc", "control": "main-gcc"}
+    assert p.slot_pools["main"] == p.slot_pools["control"] == ["main-gcc-c1", "main-gcc-c2", "main-gcc-c3"]
+    assert p.slot_pools["branch"] == ["branch-gcc-c1", "branch-gcc-c2", "branch-gcc-c3"]
+    assert list(p.worker_envs) == ["main-gcc-c1", "main-gcc-c2", "main-gcc-c3", *p.slot_pools["branch"]]
+    assert all(k == v for k, v in p.worker_envs.items())
+    own = P.load_plan(str(write_plan(tmp_path, "o", {**kw, "control_env": "main-clang-b"})))
+    assert own.slot_pools["control"] == ["main-clang-b-c1", "main-clang-b-c2", "main-clang-b-c3"]
+    aa = P.load_plan(str(write_plan(tmp_path, "aa", {"aa": True, "candidate": "main", "copies": 2})))
+    assert aa.slot_envs == {"main": "main", "branch": "main"} and aa.slot_pools["branch"] == ["main-c1", "main-c2"]
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_copy_schedule_balanced_and_distinct(tmp_path: Path, k: int) -> None:
+    p = P.load_plan(str(write_plan(tmp_path, "r", {"control": True, "order": "random", "copies": k})))
+    shifts = set()
+    for i in range(40):
+        cid = f"case{i}"
+        sched = [p.copy_schedule(cid, t) for t in range(2 * k)]
+        assert sched == [p.copy_schedule(cid, t) for t in range(2 * k)]  # deterministic
+        for slot in p.slots:  # every block of k consecutive passes visits each copy once
+            assert sorted(x[slot] for x in sched[:k]) == list(range(k))
+            assert [x[slot] for x in sched[k:]] == [x[slot] for x in sched[:k]]
+        assert all(x["main"] != x["control"] for x in sched)  # never on the same copy in a trial
+        shifts.add((sched[0]["main"], sched[0]["control"], sched[0]["branch"]))
+        w = p.trial_workers(cid, 0)
+        assert w == {s: p.slot_pools[s][sched[0][s]] for s in p.slots}
+    assert len(shifts) > 1  # shifts differ between cases
+    other = P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "seed": 99}})
+    assert [other.copy_schedule(f"case{i}", 0) for i in range(40)] != [
+        p.copy_schedule(f"case{i}", 0) for i in range(40)
+    ]
+
+
+def test_copy_schedule_aa_campaign(tmp_path: Path) -> None:
+    p = P.load_plan(str(write_plan(tmp_path, "aa", {"aa": True, "candidate": "main", "copies": 2})))
+    assert all(
+        p.copy_schedule(f"c{i}", t)["main"] != p.copy_schedule(f"c{i}", t)["branch"]
+        for i in range(10)
+        for t in range(4)
+    )
+
+
+def test_rotation_stage_configs() -> None:
+    for n in ("sym-1", "sym-2", "sym-3", "asym"):
+        base, rot = P.load_plan(n), P.load_plan(f"{n}r")
+        assert rot.name == f"{n}r" and rot.copies == 3 and base.copies == 1 and rot.raw["plan"]["extends"] == n
+        assert [c["id"] for c in P.expand(rot)] == [c["id"] for c in P.expand(base)]  # same cases
+        assert P.plan_from_raw(tomllib.loads(P.plan_toml(rot.raw))).copies == 3

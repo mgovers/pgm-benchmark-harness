@@ -40,6 +40,25 @@ descheduled. Reps below ``noise_sched_frac`` are dropped. It cannot see contenti
 deschedule the process (e.g. a busy SMT sibling, memory bandwidth); the paired design and trial-level
 replication are the defence against that. Sub-``noise_min_rep_s`` reps are never screened (the cycle
 counter is too coarse there).
+
+File copies (copy rotation)
+---------------------------
+Each separate file copy of a build carries its own persistent timing offset (layout / physical page placement of
+the shared library; up to ~2% on cheap cases). With one env per slot that offset is a fixed slot bias, common to
+every case: it is in no SE. With ``copies = k`` (plan.Plan.copy_schedule) every slot's trials cycle over k copies,
+balanced per case, with shifts that differ between cases. What that means for the uncertainty:
+
+* per case, the trial-to-trial spread of the log-ratio now includes the copy offsets (trials on different copies
+  differ by them), so the per-case SE covers the copy-to-copy variation *within* the k copies;
+* not the mean offset of a slot's k copies: a draw with variance sigma_c^2 / k (sigma_c = copy-to-copy SD), common
+  to every case of the campaign. ``copy_offsets`` estimates sigma_c per slot; ``copy_bias_var`` turns it into that
+  common variance for a comparison, which the cross-case aggregates (``dimension_table``, ``aa_bias``, the gate's
+  rows) add to their SE. Slots sharing a pool (main and the control) average over the same copies, so in their A/A
+  ratio the pool mean cancels (variance 0 when balanced). Per-case CIs and verdicts do not add it (a common offset
+  of sigma_c * sqrt(2 / k) per comparison; read effects of that size on single cases with care);
+* trial counts that are not a multiple of k (adaptive trials, error trials) weight the copies unevenly within a
+  case; with random shifts that imbalance varies between cases and ends up in the cross-case spread;
+* with ``copies = 1`` nothing changes (sigma_c is not estimable, nothing is added).
 """
 
 from __future__ import annotations
@@ -51,6 +70,7 @@ import pandas as pd
 from scipy import stats
 
 from pgmbench.analysis.load import topology_key
+from pgmbench.plan import plan_from_raw
 
 MIN_TRIALS = 3
 VERDICT_ORDER = [
@@ -155,8 +175,9 @@ def bh(p) -> np.ndarray:
     return out
 
 
-def summarize(x, s: Settings) -> dict:
-    """Mean of log-ratios with t-based 90% / 95% CIs and one-sided p-values (no verdict)."""
+def summarize(x, s: Settings, extra_var: float = 0.0) -> dict:
+    """Mean of log-ratios with t-based 90% / 95% CIs and one-sided p-values (no verdict). `extra_var`: variance
+    (log^2) of an offset common to all values, added to the SE^2 (cross-case aggregates: see copy_bias_var)."""
     x = np.asarray(x, dtype=float)
     x = x[np.isfinite(x)]
     n = len(x)
@@ -170,7 +191,7 @@ def summarize(x, s: Settings) -> dict:
         return out
     d = np.log1p(s.margin)
     sd = float(np.std(x, ddof=1))
-    se = max(sd / np.sqrt(n), 1e-12)
+    se = max(float(np.sqrt(sd**2 / n + extra_var)), 1e-12)
     df = n - 1
     t90, t95 = stats.t.ppf(1 - s.alpha, df), stats.t.ppf(0.975, df)
     out.update(
@@ -289,10 +310,11 @@ def usable(ct: pd.DataFrame) -> pd.DataFrame:
     return ct[(ct["comparability"] == "comparable") & gate & ct["ratio"].notna()]
 
 
-def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:
+def dimension_table(ct: pd.DataFrame, s: Settings, extra_var: float = 0.0) -> pd.DataFrame:
     """Aggregates with cases as units (comparable, trial-level). Model construction (init-only cases) is a
     different quantity and is aggregated separately. The cross-case geometric mean can hide opposite effects
-    in sub-groups: always read it together with the verdict counts."""
+    in sub-groups: always read it together with the verdict counts. `extra_var`: the comparison's common
+    copy-offset variance (copy_bias_var), added to every row's SE^2."""
     c = usable(ct).copy()
     if c.empty:
         return pd.DataFrame()
@@ -309,7 +331,7 @@ def dimension_table(ct: pd.DataFrame, s: Settings) -> pd.DataFrame:
         for vals, g in c.groupby(keys, observed=True):
             if vals[0].startswith("init") and keys[-1] in ("method", "batch", "load_scale"):
                 continue
-            res = summarize(g["log_ratio"].to_numpy(), s)
+            res = summarize(g["log_ratio"].to_numpy(), s, extra_var)
             counts = g["verdict"].value_counts().to_dict()
             rows.append(
                 {
@@ -408,14 +430,15 @@ def slots_in(camp) -> list[str]:
     return sorted(src["variant"].unique()) if src is not None and len(src) else []
 
 
-def aa_bias(ct_aa: pd.DataFrame, s: Settings) -> dict:
+def aa_bias(ct_aa: pd.DataFrame, s: Settings, extra_var: float = 0.0) -> dict:
     """On-the-fly bias check from the internal A/A comparison (control vs main, same build). Any systematic
     difference is a bias of the setup (slot, process, order), not of the code: it shows up as (a) a cross-case
-    mean A/A ratio away from 1 and (b) more significant A/A verdicts than the FDR allows."""
+    mean A/A ratio away from 1 and (b) more significant A/A verdicts than the FDR allows. `extra_var`: common
+    copy-offset variance of the A/A comparison (copy_bias_var; 0 when control and main share their copies)."""
     c = ct_aa[~ct_aa["low_n"] & ct_aa["ratio"].notna()] if len(ct_aa) else ct_aa
     if c is None or len(c) < MIN_TRIALS:
         return {"cases": 0 if c is None else len(c), "status": "too few cases"}
-    res = summarize(np.log(c["ratio"].to_numpy()), s)
+    res = summarize(np.log(c["ratio"].to_numpy()), s, extra_var)
     sig = c["verdict"].isin(["regression", "possible regression", "improvement", "possible improvement"])
     flags, warnings = [], []
     d = np.log1p(s.margin / 2)  # half the margin: a setup bias this large would visibly shift A/B verdicts
@@ -440,6 +463,107 @@ def aa_bias(ct_aa: pd.DataFrame, s: Settings) -> dict:
         "status": status,
         "flags": flags + warnings,
     }
+
+
+def _group_mean(codes: np.ndarray, x: np.ndarray, n: int) -> np.ndarray:
+    return np.bincount(codes, x, n) / np.maximum(np.bincount(codes, minlength=n), 1)
+
+
+def copy_offsets(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Per-copy timing offsets of a copy-rotation campaign (plan key ``copies`` > 1; else two empty frames).
+
+    Per completed trial and slot, y = ln(median of the slot's usable reps). Least squares (backfitting) of
+        y = a[case, slot] + b[trial] + o[slot, copy]
+    removes the case level of each slot (a: includes the true effect) and everything a trial's slots share (b:
+    drift, background load); o is centred per slot (relative to the slot mean), the copy of each (trial, slot)
+    coming from plan.copy_schedule (recomputed, not stored). Then per (slot, copy, case) the mean of y - a - b over
+    the case's trials on that copy; the offset is the mean of those over the cases, its SE their SD / sqrt(cases).
+
+    Returns (offsets: one row per slot and copy: env, offset_pct, se_pct, cases, trials; spread: one row per slot:
+    copies, sd_pct = the copy-to-copy SD sigma_c, from the variance of the slot's offsets minus their mean squared
+    SE (0 if not above the noise), var = sigma_c^2 in log^2). sigma_c is estimated from k offsets (k - 1 degrees
+    of freedom): rough for small k."""
+    plan = plan_from_raw(camp.meta["plan"]) if camp.meta.get("plan") else None
+    src = camp.core if s.metric == "core" else camp.reps
+    empty = pd.DataFrame(), pd.DataFrame()
+    if plan is None or plan.copies == 1 or src is None or len(src) == 0:
+        return empty
+    r = screen_noise(src, s)
+    r = r[r["use"]]
+    d = r.groupby(["trial_id", "case_id", "pass_idx", "variant"])[s.column].median().reset_index()
+    if d.empty:
+        return empty
+    sched = {k: plan.copy_schedule(*k) for k in set(zip(d["case_id"], d["pass_idx"]))}
+    d["copy"] = [sched[(c, p)][v] for c, p, v in zip(d["case_id"], d["pass_idx"], d["variant"])]
+    y = np.log(d[s.column].to_numpy(float))
+    cs, cs_keys = pd.factorize(d["case_id"] + "|" + d["variant"])
+    tt, tt_keys = pd.factorize(d["trial_id"])
+    n_cs, n_tt = len(cs_keys), len(tt_keys)
+    sc = d["variant"] + "|" + d["copy"].astype(str)
+    oc, oc_keys = pd.factorize(sc)
+    oc_slot = pd.factorize(pd.Series(oc_keys).str.split("|").str[0])[0]  # slot of each (slot, copy) level
+    a, b, o = np.zeros(n_cs), np.zeros(n_tt), np.zeros(len(oc_keys))
+    for _ in range(200):
+        a = _group_mean(cs, y - b[tt] - o[oc], n_cs)
+        b = _group_mean(tt, y - a[cs] - o[oc], n_tt)
+        o_new = _group_mean(oc, y - a[cs] - b[tt], len(oc_keys))
+        o_new -= _group_mean(oc_slot, o_new, oc_slot.max() + 1)[oc_slot]  # centred per slot
+        done = np.max(np.abs(o_new - o)) < 1e-10
+        o = o_new
+        if done:
+            break
+    d["part"] = y - a[cs] - b[tt]  # = o[slot, copy] + residual
+    per_case = d.groupby(["variant", "case_id", "copy"])["part"].mean()
+    # only cases whose trials of the slot visited every copy (with fewer, the fit leaves no information in them)
+    full = per_case.groupby(level=["variant", "case_id"]).transform("size") == plan.copies
+    per_case = per_case[full]
+    if per_case.empty:
+        return empty
+    trials = d.groupby(["variant", "copy"]).size()
+    pools = plan.slot_pools
+    rows = []
+    for (slot, copy), g in per_case.groupby(level=["variant", "copy"]):
+        rows.append(
+            {
+                "slot": slot,
+                "copy": int(copy),
+                "env": pools[slot][int(copy)] if slot in pools else str(copy),
+                "offset": float(g.mean()),
+                "se": float(np.std(g, ddof=1) / np.sqrt(len(g))) if len(g) > 1 else np.nan,
+                "cases": len(g),
+                "trials": int(trials[(slot, copy)]),
+            }
+        )
+    off = pd.DataFrame(rows)
+    off["offset"] -= off.groupby("slot")["offset"].transform("mean")  # relative to the slot mean
+    spread = []
+    for slot, g in off.groupby("slot"):
+        var = float(np.var(g["offset"], ddof=1) - np.mean(g["se"] ** 2)) if len(g) > 1 else np.nan
+        var = max(var, 0.0) if np.isfinite(var) else np.nan
+        spread.append({"slot": slot, "copies": len(g), "sd_pct": 100 * np.sqrt(var), "var": var})
+    off["offset_pct"], off["se_pct"] = 100 * off.pop("offset"), 100 * off.pop("se")
+    return off, pd.DataFrame(spread)
+
+
+def copy_bias_var(camp, s: Settings, pair: tuple[str, str], spread: pd.DataFrame | None = None) -> float:
+    """Variance (log^2) of the copy offset common to all cases of comparison `pair` (numerator, denominator): each
+    slot's trials average over its k copies, whose mean offset is a draw with variance sigma_c^2 / k (sigma_c per
+    slot from copy_offsets, or `spread`); slots on the same variant share their copies, so their pool means cancel.
+    0 without copy rotation, without an estimate, or for slots sharing their copies (control vs main)."""
+    plan = plan_from_raw(camp.meta["plan"]) if camp.meta.get("plan") else None
+    if plan is None or plan.copies == 1:
+        return 0.0
+    envs = plan.slot_envs
+    num, den = pair
+    if num not in envs or den not in envs or envs[num] == envs[den]:
+        return 0.0
+    if spread is None:
+        spread = copy_offsets(camp, s)[1]
+    if spread.empty:
+        return 0.0
+    var = spread.set_index("slot")["var"]
+    total = sum(float(var.get(slot, np.nan)) for slot in pair)
+    return total / plan.copies if np.isfinite(total) else 0.0
 
 
 def order_effects(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:

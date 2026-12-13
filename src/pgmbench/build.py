@@ -126,11 +126,19 @@ def parse_define(text: str) -> tuple[str, dict]:
     return name, {"ref": ref, "toolchain": tc}
 
 
+COPY_SUFFIX = re.compile(r"-(aa|c[0-9]+)$")  # file copies of an env: <variant>-aa (A/A), <variant>-c<i> (rotation)
+
+
 def check_variant_name(name: str, allow_aa: bool = False) -> None:
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or ".." in name:
         raise ValueError(f"invalid variant name {name!r} (letters, digits, - _ .)")
-    if name.endswith("-aa") and not allow_aa:
-        raise ValueError(f"invalid variant name {name!r} ('-aa' is reserved for A/A control envs)")
+    if COPY_SUFFIX.search(name) and not allow_aa:
+        raise ValueError(f"invalid variant name {name!r} ('-aa' and '-c<n>' are reserved for file copies of an env)")
+
+
+def copy_base(env: str) -> str:
+    """The variant an env belongs to: itself, or the variant it is a file copy of (<variant>-aa, <variant>-c<i>)."""
+    return COPY_SUFFIX.sub("", env)
 
 
 def _check_variant(name: str, toolchain: str) -> None:
@@ -536,8 +544,7 @@ def build_variant(
         ):
             print(f"[{name}] up to date ({src_info['sha'][:10]}, {toolchain}), skipping (use --force to rebuild)")
             return existing
-    busy = variants_in_use()
-    if name in busy or aa_env_name(name) in busy:
+    if name in {copy_base(e) for e in variants_in_use()}:  # the variant itself or one of its file copies
         raise RuntimeError(
             f"[{name}] is used by the campaign that is running now; rebuilding would replace its "
             "env under the running workers. Stop the campaign first."
@@ -609,9 +616,14 @@ def load_build_infos(variants: list[str]) -> dict[str, dict]:
     return infos
 
 
-# ------------------------------------------------------------------ A/A control env
+# ------------------------------------------------------------------ A/A control env and file copies
 def aa_env_name(baseline: str) -> str:
     return f"{baseline}-aa"
+
+
+def copy_env_name(variant: str, i: int) -> str:
+    """The i-th (1-based) file copy of a variant's env, for copy rotation (plan key ``copies``)."""
+    return f"{variant}-c{i}"
 
 
 def _pgm_binaries(env: Path) -> dict[str, str]:
@@ -630,31 +642,37 @@ def _pgm_binaries(env: Path) -> dict[str, str]:
 def ensure_aa_env(baseline: str = "main") -> dict:
     """envs/<baseline>-aa: the *same* baseline wheel installed as separate file copies (``--link-mode copy``).
     Two processes loading one DLL file share its physical code pages, which A/B never can (different builds);
-    separate copies make the A/A control see the same memory situation as A/B. Byte-identity with
-    envs/<baseline> is verified. Recreated whenever the baseline wheel changes. For a WSL variant the copy lives
-    in the VM next to the baseline env (see _ensure_aa_env_wsl)."""
-    base = load_build_infos([baseline])[baseline]
+    separate copies make the A/A control see the same memory situation as A/B. See ensure_copy_env."""
+    return ensure_copy_env(baseline, aa_env_name(baseline))
+
+
+def ensure_copy_env(variant: str, name: str) -> dict:
+    """envs/<name>: the variant's wheel installed again as separate file copies (``--link-mode copy``), verified
+    byte-identical with envs/<variant>; reused while its info records the variant's wheel hash and the env exists,
+    else recreated. Its build info is the variant's (same sha and wheel hash, hence the same build key) plus
+    ``copy_of`` / ``link_mode``. For a WSL variant the copy lives in the VM next to the variant's env (see
+    _ensure_copy_env_wsl)."""
+    base = load_build_infos([variant])[variant]
     if base["platform"] == "wsl":
-        return _ensure_aa_env_wsl(baseline, base)
-    aa = aa_env_name(baseline)
-    info_path = paths.build_info_path(aa)
+        return _ensure_copy_env_wsl(variant, name, base)
+    info_path = paths.build_info_path(name)
     if info_path.exists():
         info = json.loads(info_path.read_text())
-        if info.get("wheel_sha256") == base["wheel_sha256"] and paths.env_python(aa).exists():
+        if info.get("wheel_sha256") == base["wheel_sha256"] and paths.env_python(name).exists():
             return info
-    wheel = paths.BUILDS / baseline / "dist" / base["wheel"]
+    wheel = paths.BUILDS / variant / "dist" / base["wheel"]
     if _sha256(wheel) != base["wheel_sha256"]:
-        raise RuntimeError(f"{wheel} does not match envs/{baseline}'s wheel hash; rebuild {baseline} first")
+        raise RuntimeError(f"{wheel} does not match envs/{variant}'s wheel hash; rebuild {variant} first")
     numpy_version = subprocess.run(
-        [str(paths.env_python(baseline)), "-I", "-c", "import numpy; print(numpy.__version__)"],
+        [str(paths.env_python(variant)), "-I", "-c", "import numpy; print(numpy.__version__)"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
-    env = paths.ENVS / aa
+    env = paths.ENVS / name
     if env.exists():
         shutil.rmtree(env)
-    print(f"[{aa}] creating A/A copy of envs/{baseline} (separate file copies of the same wheel)")
+    print(f"[{name}] creating a file copy of envs/{variant} (separate file copies of the same wheel)")
     subprocess.run(["uv", "venv", "--python", PYTHON_VERSION, str(env)], check=True, capture_output=True)
     subprocess.run(
         [
@@ -664,19 +682,19 @@ def ensure_aa_env(baseline: str = "main") -> dict:
             "--link-mode",
             "copy",
             "--python",
-            str(paths.env_python(aa)),
+            str(paths.env_python(name)),
             str(wheel),
             f"numpy=={numpy_version}",
         ],
         check=True,
         capture_output=True,
     )
-    if _pgm_binaries(env) != _pgm_binaries(paths.ENVS / baseline):
-        raise RuntimeError(f"envs/{aa} is not byte-identical to envs/{baseline}")
+    if _pgm_binaries(env) != _pgm_binaries(paths.ENVS / variant):
+        raise RuntimeError(f"envs/{name} is not byte-identical to envs/{variant}")
     info = {
         **base,
-        "variant": aa,
-        "copy_of": baseline,
+        "variant": name,
+        "copy_of": variant,
         "link_mode": "copy",
         "built_at": dt.datetime.now().isoformat(timespec="seconds"),
     }
@@ -684,20 +702,19 @@ def ensure_aa_env(baseline: str = "main") -> dict:
     return info
 
 
-def _ensure_aa_env_wsl(baseline: str, base: dict) -> dict:
-    """WSL counterpart of ensure_aa_env: $HOME/pgmbench/envs/<baseline>-aa, the baseline wheel installed with
+def _ensure_copy_env_wsl(variant: str, name: str, base: dict) -> dict:
+    """WSL counterpart of ensure_copy_env: $HOME/pgmbench/envs/<name>, the variant's wheel installed with
     ``--link-mode copy`` (uv's default hardlinks its cache, so even two envs of one wheel would share inodes and
-    page-cache pages). Not the default control of WSL campaigns (that stays the baseline env, so that existing
-    campaigns resume unchanged): opt in with ``control_env = "<baseline>-aa"`` in the plan."""
-    aa = aa_env_name(baseline)
-    info_path = paths.build_info_path(aa)
+    page-cache pages). The A/A copy <baseline>-aa is not the default control of WSL campaigns (that stays the
+    baseline env, so that existing campaigns resume unchanged): opt in with ``control_env = "copy"`` in the plan."""
+    info_path = paths.build_info_path(name)
     if info_path.exists():
         info = json.loads(info_path.read_text())
         if info.get("wheel_sha256") == base["wheel_sha256"] and _wsl_env_ok(info):
             return info
     base_env = base["env_root"].rstrip("/")
-    env = f"{base_env.rsplit('/', 1)[0]}/{aa}"
-    wheel = f"{base['wsl_home']}/pgmbench/builds/{baseline}/dist/{base['wheel']}"
+    env = f"{base_env.rsplit('/', 1)[0]}/{name}"
+    wheel = f"{base['wsl_home']}/pgmbench/builds/{variant}/dist/{base['wheel']}"
     # the package files of both envs, as "<sha256>  <relative path>" lines, must be identical
     sums = (
         'd=$(ls -d "$1"/lib/python*/site-packages/power_grid_model) && cd "$d" && '
@@ -713,15 +730,17 @@ uv pip install --link-mode copy --python "{env}/bin/python" "{wheel}" "numpy==$n
 sums() {{ {sums}; }}
 test "$(sums "{base_env}")" = "$(sums "{env}")"
 """
-    print(f"[{aa}] creating A/A copy of {base_env} in WSL (separate file copies of the same wheel)")
-    log = paths.BUILDS / aa / "build.log"
+    print(f"[{name}] creating a file copy of {base_env} in WSL (separate file copies of the same wheel)")
+    log = paths.BUILDS / name / "build.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     if wsl_run(script, log=log).returncode != 0:
-        raise RuntimeError(f"[{aa}] creating the WSL A/A copy failed (wheel changed, or not byte-identical); see {log}")
+        raise RuntimeError(
+            f"[{name}] creating the WSL file copy failed (wheel changed, or not byte-identical); see {log}"
+        )
     info = {
         **base,
-        "variant": aa,
-        "copy_of": baseline,
+        "variant": name,
+        "copy_of": variant,
         "link_mode": "copy",
         "env_root": env,
         "python_path": f"{env}/bin/python",

@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# sym-3.toml (staged run, stage 3 of 4) with copy rotation: every slot's trials cycle over 3 byte-identical file
+# copies of its build's env (<variant>-c1 .. -c3, created at campaign creation), so the persistent timing offset of
+# a single file copy (up to ~2% on cheap cases) averages out instead of becoming a fixed slot bias, and the
+# copy-to-copy spread is measured (report: File copies) and enters the SE of the aggregates and of the gate.
+# copies = 3: the 3 base passes visit every copy exactly once per case (balanced); 2 x 3 copy envs per pairing
+# (~50 MB each on Windows), 6 worker processes instead of 3. A separate plan, so campaigns of sym-3 keep theirs.
+[plan]
+extends = "sym-3"
+name = "sym-3r"
+copies = 3
