@@ -128,6 +128,16 @@ def main(argv: list[str] | None = None) -> None:
         help="descriptive report from 1 trial per case on (report-prelim*.html); per-case verdicts still need 3 trials",
     )
 
+    p_gate = sub.add_parser(
+        "gate",
+        help="fail-fast check between stages: exit 1 on hints of a regression (branch vs main, minus the "
+        "internal A/A control); a hint to investigate, not a verdict. Writes results/<campaign>/gate.txt",
+    )
+    p_gate.add_argument("campaign", nargs="+", help="campaign name(s)")
+    p_gate.add_argument("--threshold", type=float, default=0.01, help="change that counts (0.01 = 1%%)")
+    p_gate.add_argument("--z", type=float, default=3.0, help="z = mean / SE a hint needs")
+    p_gate.add_argument("--min-cases", type=int, default=5, help="cases a row needs")
+
     p_ov = sub.add_parser(
         "overview",
         help="combined overview of several campaigns (e.g. one per compiler), "
@@ -225,6 +235,10 @@ def main(argv: list[str] | None = None) -> None:
             watch=args.watch,
             preliminary=args.preliminary,
         )
+    elif args.command == "gate":
+        from pgmbench.analysis.gate import gate
+
+        raise SystemExit(gate(args.campaign, threshold=args.threshold, z=args.z, min_cases=args.min_cases))
     elif args.command == "overview":
         from pgmbench import sysinfo
         from pgmbench.analysis.overview import build_overview

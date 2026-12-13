@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Staged run, stage 1 of 4 (sym-1 -> sym-2 -> sym-3 -> asym; results/run-staged.sh): fail fast. full.toml split
+# into disjoint cost tiers, symmetric first (asym is known to improve a lot; sym must not regress). A stage's
+# passes are checked with `pgmbench gate` before the next step, so an issue shows after minutes, not after the
+# whole overview.
+#
+# This stage: the cheap symmetric cases (cost <= 2e4 us/rep, the settings of short.toml: 10 reps per trial and
+# a short cooldown, as their trials are dominated by fixed overhead), plus 2 sentinels per (calc, method) from
+# the expensive tiers (up to full's budget of 3e6), for an early look at how a result extends to large cases.
+[plan]
+extends = "full"
+name = "sym-1"
+reps = 10
+cooldown_s = 0.05
+cost_budget = 2e4
+sentinels = 2
+sentinel_max_cost = 3e6
+
+[dims]
+symmetric = [true]

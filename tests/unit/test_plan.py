@@ -69,6 +69,10 @@ def test_plan_from_raw_roundtrip(tmp_path: Path) -> None:
         ({"core_reps": 1}, "core_reps must be 0 or >= 3"),
         ({"reps": 4}, "must be odd"),
         ({"core_reps": 4}, "must be odd"),
+        ({"cost_min": 1e5, "cost_budget": 1e5}, "cost_min must be below cost_budget"),
+        ({"sentinels": -1}, "sentinels must be an integer"),
+        ({"sentinels": 1.5}, "sentinels must be an integer"),
+        ({"cost_budget": 1e5, "sentinel_max_cost": 1e4}, "sentinel_max_cost must be >= cost_budget"),
     ],
 )
 def test_plan_validation(tmp_path: Path, plan_kw: dict, msg: str) -> None:
@@ -203,3 +207,98 @@ def test_estimate_hours_and_describe(capsys: pytest.CaptureFixture[str]) -> None
     out = capsys.readouterr().out
     assert f"{len(cases)} cases after cost budget" in out
     assert "estimated" in out and "pf.newton_raphson.sym" in out
+
+
+def test_extends_merges_tables(tmp_path: Path) -> None:
+    write_plan(tmp_path, "base", {"passes": 3, "reps": 5, "seed": 9}, {**SMALL_DIMS, "symmetric": [True, False]})
+    write_plan(tmp_path, "nomethods", {"extends": "base", "reps": 7, "name": None}, methods={"pf": ["linear"]})
+    f = tmp_path / "child.toml"
+    f.write_text('[plan]\nextends = "base"\nreps = 7\n[dims]\nsymmetric = [false]\n', encoding="utf-8")
+    p = P.load_plan(str(f))
+    assert (p.name, p.reps, p.passes, p.seed) == ("child", 7, 3, 9)  # own name, own keys, the base's others
+    assert p.dims == {**SMALL_DIMS, "symmetric": [False]}  # shallow per table
+    assert p.raw["plan"]["extends"] == "base" and "methods" not in p.raw
+    q = P.plan_from_raw(p.raw)  # the merged snapshot is self-contained
+    assert (q.name, q.reps, q.passes, q.dims) == (p.name, p.reps, p.passes, p.dims)
+    assert P.expand(q) == P.expand(p)
+    m = P.load_plan(str(tmp_path / "nomethods.toml"))
+    assert m.methods == {"pf": ["linear"]} and m.name == "nomethods" and m.reps == 7
+
+
+def test_extends_errors(tmp_path: Path) -> None:
+    f = tmp_path / "orphan.toml"
+    f.write_text('[plan]\nextends = "nope"\n', encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="nope"):
+        P.load_plan(str(f))
+    f.write_text('[plan]\nextends = "orphan"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="extends itself"):
+        P.load_plan(str(f))
+
+
+def test_cost_tiers_disjoint(tmp_path: Path) -> None:
+    dims = {**SMALL_DIMS, "n_nodes": [10, 100, 1000, 10000], "batch": ["init", "single", 10, 100]}
+    tiers = [(0, 2e3), (2e3, 2e4), (2e4, 1e12)]
+    parts = [
+        P.expand(P.load_plan(str(write_plan(tmp_path, f"t{i}", {"cost_min": lo, "cost_budget": hi}, dims))))
+        for i, (lo, hi) in enumerate(tiers)
+    ]
+    assert all(parts)
+    for (lo, hi), cases in zip(tiers, parts):
+        assert all(lo < c["cost"] <= hi for c in cases)
+    ids = [c["id"] for cases in parts for c in cases]
+    everything = P.expand(P.load_plan(str(write_plan(tmp_path, "all", {"cost_budget": 1e12}, dims))))
+    assert sorted(ids) == sorted(c["id"] for c in everything)  # disjoint and complete
+
+
+def test_sentinels(tmp_path: Path) -> None:
+    dims = {
+        "calc": ["pf", "se"],
+        "symmetric": [True, False],
+        "topology": ["radial", "heavy"],
+        "n_nodes": [10, 100, 1000, 10000],
+        "batch": ["single", 1, 10, 100, 1000],
+    }
+    kw = {"cost_budget": 5e3, "sentinels": 2, "sentinel_max_cost": 5e5}
+    p = P.load_plan(str(write_plan(tmp_path, "s", kw, dims, methods={"pf": ["linear", "newton_raphson"]})))
+    cases = P.expand(p)
+    sent = [c for c in cases if c.get("sentinel")]
+    assert sent and all(5e3 < c["cost"] <= 5e5 for c in sent)
+    assert all(c["cost"] <= 5e3 and "sentinel" not in c for c in cases if not c.get("sentinel"))
+    groups: dict = {}
+    for c in sent:
+        groups.setdefault((c["calc"], c["method"], c["symmetric"]), []).append(c)
+    assert len(groups) == 8 and all(len(g) == 2 for g in groups.values())  # pf: 2 methods, se: all 2; x sym
+    assert all(g[0]["id"] != g[1]["id"] for g in groups.values())  # one from each half of the cost range
+    assert P.expand(p) == cases  # deterministic
+    other = P.expand(P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "seed": 1}}))
+    assert {c["id"] for c in other if c.get("sentinel")} != {c["id"] for c in sent}  # seeded
+    # case ids and stored dims do not change: a sentinel is the same case as in a plan that includes it
+    big = {c["id"]: c for c in P.expand(P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "cost_budget": 5e5}}))}
+    assert all({k: v for k, v in c.items() if k != "sentinel"} == big[c["id"]] for c in sent)
+    # fewer candidates than sentinels: all of them; sentinel_max_cost defaults to the budget (none)
+    one = P.expand(P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "sentinels": 50}}))
+    assert sum(1 for c in one if c.get("sentinel")) == sum(1 for c in big.values() if c["cost"] > 5e3)
+    none = P.expand(P.plan_from_raw({**p.raw, "plan": {**p.raw["plan"], "sentinel_max_cost": None}}))
+    assert not any(c.get("sentinel") for c in none)
+
+
+def test_stage_configs_split_full() -> None:
+    full = P.expand(P.load_plan("full"))
+    stages = {n: P.load_plan(n) for n in ("sym-1", "sym-2", "sym-3", "asym")}
+    assert all(p.raw["plan"]["extends"] == "full" and p.name == n for n, p in stages.items())
+    assert stages["sym-3"].reps == 3 and stages["sym-1"].reps == 10
+    tiers = {n: [c for c in P.expand(p) if not c.get("sentinel")] for n, p in stages.items()}
+    ids = sorted(c["id"] for cases in tiers.values() for c in cases)
+    assert ids == sorted(c["id"] for c in full)  # disjoint, together the full plan
+    assert all(c["symmetric"] for n in ("sym-1", "sym-2", "sym-3") for c in tiers[n])
+    sent = [c for c in P.expand(stages["sym-1"]) if c.get("sentinel")]
+    assert len(sent) == 2 * len({(c["calc"], c["method"]) for c in tiers["sym-1"]})
+    assert {c["id"] for c in sent} <= {c["id"] for c in full}
+
+
+def test_describe_tiers_and_sentinels(capsys: pytest.CaptureFixture[str]) -> None:
+    P.describe_plan("sym-1")
+    out = capsys.readouterr().out
+    assert "sentinels up to 3e+06)" in out and "pf.linear.sym" in out and "+ 2 sentinels" in out
+    P.describe_plan("sym-2")
+    assert "cost tier (20000, 300000]" in capsys.readouterr().out

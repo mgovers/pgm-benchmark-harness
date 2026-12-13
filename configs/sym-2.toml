@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Staged run, stage 2 of 4 (see sym-1.toml): the medium symmetric cases, 2e4 < cost <= 3e5 us/rep.
+# A rep takes 20-300 ms here, so a trial is a few seconds: 5 reps per trial and a 0.25 s cooldown sit between
+# short.toml (overhead-dominated cases) and full.toml (cases where a trial takes tens of seconds).
+[plan]
+extends = "full"
+name = "sym-2"
+reps = 5
+cooldown_s = 0.25
+cost_min = 2e4
+cost_budget = 3e5
+
+[dims]
+symmetric = [true]

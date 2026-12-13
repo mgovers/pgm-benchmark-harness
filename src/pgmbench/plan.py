@@ -18,6 +18,14 @@ remaining set still spans the (n_nodes x batch) plane per configuration. At run 
 median repetition exceeds ``max_rep_seconds`` is kept as a boundary case, and every case that dominates it
 (same everything, larger or equal n_nodes and batch) is skipped.
 
+``cost_min`` also drops the cheap cases, so plans with adjacent (cost_min, cost_budget] tiers split the search
+space into disjoint stages; a few ``sentinels`` per (calc, method, symmetric) from the tiers above give an early
+look at larger cases.
+
+A plan can extend another one (``extends = "full"`` in ``[plan]``): the child's ``[plan]``, ``[dims]`` and
+``[methods]`` keys replace the base's, table by table. ``Plan.raw`` is the merged result, so a campaign's frozen
+snapshot never depends on the base file.
+
 When a campaign is created, the expanded case list is frozen into its database; resumes run exactly that
 list, so later edits of this cost model or of a config never change a running campaign.
 """
@@ -57,6 +65,9 @@ PLAN_KEYS = (
     "rep_timeout_factor",
     "validate_samples",
     "cost_budget",
+    "cost_min",
+    "sentinels",
+    "sentinel_max_cost",
     "stop_at",
     "aa",
     "baseline",
@@ -85,6 +96,11 @@ class Plan:
     rep_timeout_factor: float = 10.0
     validate_samples: int = 32
     cost_budget: float = 5e6  # microseconds per repetition (estimated)
+    cost_min: float = 0.0  # cases estimated at or below this are dropped (cost tiers (cost_min, cost_budget])
+    # sentinels: this many extra cases per (calc, method, symmetric) from (cost_budget, sentinel_max_cost],
+    # spread over their cost range (an early look at larger cases; default: none)
+    sentinels: int = 0
+    sentinel_max_cost: float | None = None  # None = cost_budget
     stop_at: str | None = None
     aa: bool = False  # A/A control: the 'branch' slot runs the baseline build too (calibrates false positives)
     baseline: str = "main"  # variant (configs/variants.toml) measured in slot 'main'
@@ -172,6 +188,12 @@ def _apply(plan: Plan, raw: dict) -> Plan:
         raise ValueError("adaptive: max_trials must be >= passes (and >= 3) and 0 < target_ci < 1")
     if plan.reps < 3:
         raise ValueError("reps must be >= 3")
+    if not plan.cost_min < plan.cost_budget:
+        raise ValueError("cost_min must be below cost_budget")
+    if not isinstance(plan.sentinels, int) or plan.sentinels < 0:
+        raise ValueError("sentinels must be an integer >= 0")
+    if plan.sentinel_max_cost is not None and plan.sentinel_max_cost < plan.cost_budget:
+        raise ValueError("sentinel_max_cost must be >= cost_budget")
     if plan.core_reps not in (0,) and plan.core_reps < 3:
         raise ValueError("core_reps must be 0 or >= 3")
     if plan.order == "abba" and (plan.reps % 2 == 0 or (plan.core_reps and plan.core_reps % 2 == 0)):
@@ -185,14 +207,30 @@ def _apply(plan: Plan, raw: dict) -> Plan:
     return plan
 
 
-def load_plan(name_or_path: str) -> Plan:
+def _read_raw(name_or_path: str, folder: Path, seen: tuple[Path, ...] = ()) -> dict:
+    """A plan file as a dict, with its `extends` chain merged in (a bare name is looked up in `folder`)."""
     p = Path(name_or_path)
     if not p.suffix:
-        p = paths.CONFIGS / f"{name_or_path}.toml"
+        p = folder / f"{name_or_path}.toml"
     if not p.exists():
         raise FileNotFoundError(f"plan {name_or_path!r} not found ({p})")
+    if p.resolve() in seen:
+        raise ValueError(f"plan {name_or_path!r} extends itself")
     raw = tomllib.loads(p.read_text(encoding="utf-8"))
-    return _apply(Plan(name=raw.get("plan", {}).get("name", p.stem), raw=raw), raw)
+    raw.setdefault("plan", {}).setdefault("name", p.stem)
+    base = raw["plan"].get("extends")
+    if base is None:
+        return raw
+    merged = _read_raw(base, p.parent, (*seen, p.resolve()))
+    for table in ("plan", "dims", "methods"):
+        if table in raw:
+            merged[table] = {**merged.get(table, {}), **raw[table]}
+    return merged
+
+
+def load_plan(name_or_path: str) -> Plan:
+    raw = _read_raw(name_or_path, paths.CONFIGS)
+    return _apply(Plan(name=raw["plan"]["name"], raw=raw), raw)
 
 
 def plan_from_raw(raw: dict) -> Plan:
@@ -251,6 +289,8 @@ def case_id(c: dict) -> str:
 def expand(plan: Plan) -> list[dict]:
     d = plan.dims
     cases: dict[str, dict] = {}
+    above: dict[str, dict] = {}  # sentinel candidates: (cost_budget, sentinel_max_cost]
+    sentinel_max = plan.cost_budget if plan.sentinel_max_cost is None else plan.sentinel_max_cost
     for calc, sym, topo, n, batch, thr, ls in itertools.product(
         d.get("calc", ["pf", "se", "sc"]),
         d.get("symmetric", [True, False]),
@@ -280,11 +320,30 @@ def expand(plan: Plan) -> list[dict]:
             }
             c["iterative"] = (calc, method) in ITERATIVE
             c["cost"] = est_cost(c)
-            if c["cost"] > plan.cost_budget:
-                continue
             c["id"] = case_id(c)
-            cases[c["id"]] = c
+            if plan.cost_min < c["cost"] <= plan.cost_budget:
+                cases[c["id"]] = c
+            elif plan.cost_budget < c["cost"] <= sentinel_max:
+                above[c["id"]] = c
+    if plan.sentinels:
+        cases.update({c["id"]: c for c in pick_sentinels(plan, list(above.values()))})
     return sorted(cases.values(), key=lambda c: (c["cost"], c["id"]))
+
+
+def pick_sentinels(plan: Plan, candidates: list[dict]) -> list[dict]:
+    """`plan.sentinels` cases per (calc, method, symmetric): one seeded random pick from each of that many
+    equal slices of the group's cost-sorted candidates (spread from just above the budget to the top)."""
+    rng = random.Random(f"{plan.seed}-sentinels")
+    groups: dict[tuple, list[dict]] = {}
+    for c in sorted(candidates, key=lambda c: (c["cost"], c["id"])):
+        groups.setdefault((c["calc"], c["method"], c["symmetric"]), []).append(c)
+    out = []
+    for _, g in sorted(groups.items()):
+        k = min(plan.sentinels, len(g))
+        for i in range(k):
+            c = rng.choice(g[i * len(g) // k : (i + 1) * len(g) // k])
+            out.append(c | {"sentinel": True})
+    return out
 
 
 def pass_order(plan: Plan, cases: list[dict], pass_idx: int) -> list[dict]:
@@ -328,12 +387,17 @@ def describe_plan(name: str) -> None:
     plan = load_plan(name)
     cases = expand(plan)
     print(json.dumps(plan.raw.get("plan", {}), indent=1))
-    print(f"{len(cases)} cases after cost budget {plan.cost_budget:g} us/rep")
+    n_sent = sum(1 for c in cases if c.get("sentinel"))
+    tier = f"cost budget {plan.cost_budget:g}"
+    if plan.cost_min:
+        tier = f"cost tier ({plan.cost_min:g}, {plan.cost_budget:g}]"
+    sent = f" ({len(cases) - n_sent} + {n_sent} sentinels up to {plan.sentinel_max_cost:g})" if n_sent else ""
+    print(f"{len(cases)} cases after {tier} us/rep{sent}")
     by: dict = {}
     for c in cases:
         k = (c["calc"], c["method"], "sym" if c["symmetric"] else "asym")
-        by[k] = by.get(k, 0) + 1
-    for k, v in sorted(by.items()):
-        print(f"  {'.'.join(k):40s} {v}")
+        by.setdefault(k, [0, 0])[bool(c.get("sentinel"))] += 1
+    for k, (n, s) in sorted(by.items()):
+        print(f"  {'.'.join(k):40s} {n}" + (f" + {s} sentinels" if s else ""))
     h_pass, h_val = estimate_hours(plan, cases)
     print(f"estimated ~{h_pass:.2f} h per pass (+ ~{h_val:.2f} h one-off validation in pass 1)")

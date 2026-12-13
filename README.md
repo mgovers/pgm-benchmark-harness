@@ -93,12 +93,17 @@ Plans (`configs/*.toml`):
 * `probe`: a few larger cases to calibrate the cost model
 * `overnight`: the full scaling study (10 to 100k nodes, init-only to 10k scenarios, cost-capped, about 2 h per
   pass), `passes = 0` = keep re-measuring until stopped
+* `full` / `short`: the A/B analysis with internal A/A control (below); `short` = its cheap half
+* `sym-1`, `sym-2`, `sym-3`, `asym`: `full` in stages for staged, fail-fast runs (below)
 
 Plan keys: `reps` / `core_reps` (timed reps per variant per trial, without and with PGM's benchmark logger;
 odd numbers, see below),
 `warmup`, `passes`, `cooldown_s` (pause between trials), `max_rep_seconds`, `rep_timeout_factor`,
-`validate_samples`, `cost_budget` (µs per rep), `stop_at`, `control` / `control_env`, `order`, `adaptive` /
-`max_trials` / `target_ci` / `adaptive_max_cost` (see below); dimensions under `[dims]`.
+`validate_samples`, `cost_budget` (µs per rep), `cost_min` / `sentinels` / `sentinel_max_cost` (cost tiers, see
+below), `stop_at`, `control` / `control_env`, `order`, `adaptive` / `max_trials` / `target_ci` /
+`adaptive_max_cost` (see below); dimensions under `[dims]`. `extends = "full"` in `[plan]` starts from
+`configs/full.toml`: the plan's own `[plan]`, `[dims]` and `[methods]` keys replace the base's, table by table.
+A campaign freezes the merged plan, so later edits of the base never change it.
 
 ### A/A control
 
@@ -159,6 +164,40 @@ The report header lists the slots with their roles, the order mode and the adapt
 ```powershell
 uv run pgmbench serve --start full-gcc-1 --plan full --baseline main-gcc --candidate branch-gcc --exit-when-done
 ```
+
+### Staged, fail-fast runs (`configs/sym-*.toml`, `configs/asym.toml`)
+
+A full overview takes days for all compilers; an issue (a regression, a setup bias) should show after minutes.
+The stage plans split `full.toml` into disjoint cost tiers, symmetric first (asym is known to improve a lot,
+so the question there is mainly whether sym regresses), each a campaign of its own:
+
+| plan | cases | cost per rep (µs) | settings |
+|---|---|---|---|
+| `sym-1` | sym | ≤ 2e4, + 2 *sentinels* per (calc, method) up to 3e6 | as `short` (10 reps, 0.05 s cooldown) |
+| `sym-2` | sym | 2e4 – 3e5 | 5 reps, 0.25 s cooldown |
+| `sym-3` | sym | 3e5 – 3e6 | as `full` |
+| `asym` | asym | ≤ 3e6 | as `full` |
+
+`cost_min` drops the cases at or below it, so tiers `(cost_min, cost_budget]` do not overlap. `sentinels = k`
+adds k cases per (calc, method, symmetric) from `(cost_budget, sentinel_max_cost]`, a seeded pick from each of k
+equal slices of the group's cost range: an early look at how a result extends to large cases (marked
+`"sentinel": true` in the stored case spec; case ids are unchanged). `pgmbench plan <plan>` prints the counts.
+
+`results/run-staged.sh` (from PowerShell: `results/run-staged.ps1`) runs, per stage and for all compilers:
+pass 1, then passes 2 and 3, then the adaptive phase, each followed by `pgmbench gate` on the stage's four
+campaigns; a hint stops the chain. After each step `results/_overview/staged.html` shows the current stage.
+
+```powershell
+uv run pgmbench gate stg-sym-1-msvc-1 stg-sym-1-gcc-1 [--threshold 0.01] [--z 3] [--min-cases 5]
+```
+
+The gate takes per case d = ln(A/B ratio) − ln(A/A ratio) (control vs main of the same trials; the A/B ratio
+alone without a control), from one trial per case on. Per (sym/asym, calc) group, with model construction as its
+own group `init`, and per value of method, topology, n_nodes, batch and load_scale (≥ `min-cases` cases), it
+shows the mean change ± SE and z = mean / SE. A **regression hint** is a change above `threshold` at z ≥ `z`
+(exit code 1); an A/A change of that size is an **A/A drift** warning (environment suspect, not failing). The
+output also goes to `results/<campaign>/gate.txt`. It is a hint to investigate, not a verdict: within one pass
+the per-case SE misses run-wide offsets (about 2% between two identical runs), so z is optimistic.
 
 ### Other toolchains and commits (variants)
 
@@ -362,6 +401,7 @@ src/pgmbench/
   worker/main.py  runs inside a variant venv (numpy + power_grid_model only)
   worker/gridgen.py  deterministic grid / update generator
   analysis/       report: load.py (read-only DB access), stats.py, scaling.py, report.py (plotly HTML)
+                  gate.py (`pgmbench gate`: fail-fast check between stages)
 configs/          plans
 ```
 

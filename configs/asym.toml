@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Staged run, stage 4 of 4 (see sym-1.toml): all asymmetric cases (cost <= 3e6 us/rep) with the settings of
+# full.toml. Asym is expected to improve a lot; this stage is the final evidence for it, run once the
+# symmetric stages show no remaining issues.
+[plan]
+extends = "full"
+name = "asym"
+
+[dims]
+symmetric = [false]

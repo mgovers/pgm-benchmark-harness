@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Staged run, stage 3 of 4 (see sym-1.toml): the expensive symmetric cases, 3e5 < cost <= 3e6 us/rep, with the
+# settings of full.toml. Together with sym-1 and sym-2 this is full.toml's symmetric half.
+[plan]
+extends = "full"
+name = "sym-3"
+cost_min = 3e5
+
+[dims]
+symmetric = [true]
