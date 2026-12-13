@@ -169,9 +169,11 @@ clean.
 - **Generation-3 evidence**: staged runs for medium / long sym cases and asym still running.
 - **clang / clang-cl asym se** is not faster than main (gen 2: +0.7% / +0.1%), where MSVC and GCC gain 7–15%. Not a
   significant regression, but unexplained.
-- **MSVC `Eigen::internal::pmadd<Packet1cd>`** is an out-of-line 14-instruction function, ~33% of samples in asym SE
-  (126 call sites in main, 30 in the branch). Pre-existing; getting it inlined could be a real MSVC win, not
-  investigated.
+- **Out of scope: MSVC `Eigen::internal::pmadd<Packet1cd>`** is an out-of-line 14-instruction function, ~33% of
+  samples in asym SE. On the branch all 30 remaining call sites are in `SparseLUSolver<ILSEGainBlock<…>>` (the
+  iterative linear SE's LU on plain Eigen 6×6 / 2×2 blocks, asym and sym); main has the same ones plus 96 from Eigen
+  expressions on the old 3×3 tensors, which the branch removed. A pre-existing LU-solver / Eigen issue, not part of
+  this branch; a separate follow-up from `main`.
 - **GCC `sqrt` / `arg` on vectors** are slower than main in microbenchmarks (errno handling); not visible end-to-end
   so far. `-fno-math-errno` would be a build-flag change, not a code change.
 - **macOS / Apple clang + libc++** not measured; the multiply fix is expected to apply (same Annex G shape in libc++).
