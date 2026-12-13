@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Early-out version of full.toml: the same search space, method (A/A control, random rep order, adaptive trials)
+# and statistics, restricted to the cheap cases. A regression in cheap cases is a regression on its own, so this
+# answers "is the branch at least as fast" in a fraction of the time; run full.toml afterwards to see how the
+# result extends to the large cases.
+#
+# cost_budget = 2e4 us/rep keeps about half the cases (918 of 1794 in the gen-2 timings: every calculation type,
+# sym + asym, up to mid sizes and batch counts). Their trials are dominated by fixed overhead, not by PGM: in
+# full.toml the 0.5 s cooldown after every trial is most of a cheap trial. The cooldown only separates trials
+# (main, branch and the control are interleaved within a trial), so a short one is enough here; a bias from it
+# would show in the A/A check.
+# reps = 10: in the gen-2 data about two thirds of the trial-to-trial variance of branch/main in cheap cases is a
+# per-trial offset shared by all reps of a trial, so more reps per trial cut the noise only ~20% (more trials do
+# the rest), but for these cases a rep costs about a millisecond.
+# Expected: about 4-5 min per pass per compiler, under an hour per compiler including the adaptive phase.
+[plan]
+name = "short"
+reps = 10
+core_reps = 3
+warmup = 1
+passes = 3
+cooldown_s = 0.05
+max_rep_seconds = 10
+rep_timeout_factor = 15
+validate_samples = 32
+cost_budget = 2e4
+control = true
+order = "random"
+adaptive = true
+max_trials = 10
+target_ci = 0.02
+adaptive_max_cost = 2e5
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true, false]
+topology = ["radial", "light", "heavy"]
+n_nodes = [10, 100, 1000, 10000, 100000]
+batch = ["init", "single", 1, 10, 100, 1000, 10000]
+threading = [-1]
+load_scale = [1.0, 20.0]
+output = ["node"]
