@@ -631,14 +631,11 @@ def ensure_aa_env(baseline: str = "main") -> dict:
     """envs/<baseline>-aa: the *same* baseline wheel installed as separate file copies (``--link-mode copy``).
     Two processes loading one DLL file share its physical code pages, which A/B never can (different builds);
     separate copies make the A/A control see the same memory situation as A/B. Byte-identity with
-    envs/<baseline> is verified. Recreated whenever the baseline wheel changes. Windows and native Linux/macOS
-    variants (not WSL: its envs live inside the VM)."""
+    envs/<baseline> is verified. Recreated whenever the baseline wheel changes. For a WSL variant the copy lives
+    in the VM next to the baseline env (see _ensure_aa_env_wsl)."""
     base = load_build_infos([baseline])[baseline]
     if base["platform"] == "wsl":
-        raise ValueError(
-            f"A/A control is not implemented for WSL variants ({baseline!r}, {base['toolchain']}): "
-            "use control_env with an independent build instead"
-        )
+        return _ensure_aa_env_wsl(baseline, base)
     aa = aa_env_name(baseline)
     info_path = paths.build_info_path(aa)
     if info_path.exists():
@@ -683,5 +680,53 @@ def ensure_aa_env(baseline: str = "main") -> dict:
         "link_mode": "copy",
         "built_at": dt.datetime.now().isoformat(timespec="seconds"),
     }
+    info_path.write_text(json.dumps(info, indent=2))
+    return info
+
+
+def _ensure_aa_env_wsl(baseline: str, base: dict) -> dict:
+    """WSL counterpart of ensure_aa_env: $HOME/pgmbench/envs/<baseline>-aa, the baseline wheel installed with
+    ``--link-mode copy`` (uv's default hardlinks its cache, so even two envs of one wheel would share inodes and
+    page-cache pages). Not the default control of WSL campaigns (that stays the baseline env, so that existing
+    campaigns resume unchanged): opt in with ``control_env = "<baseline>-aa"`` in the plan."""
+    aa = aa_env_name(baseline)
+    info_path = paths.build_info_path(aa)
+    if info_path.exists():
+        info = json.loads(info_path.read_text())
+        if info.get("wheel_sha256") == base["wheel_sha256"] and _wsl_env_ok(info):
+            return info
+    base_env = base["env_root"].rstrip("/")
+    env = f"{base_env.rsplit('/', 1)[0]}/{aa}"
+    wheel = f"{base['wsl_home']}/pgmbench/builds/{baseline}/dist/{base['wheel']}"
+    # the package files of both envs, as "<sha256>  <relative path>" lines, must be identical
+    sums = (
+        'd=$(ls -d "$1"/lib/python*/site-packages/power_grid_model) && cd "$d" && '
+        "find . -type f -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum"
+    )
+    script = f"""
+set -e
+test "$(sha256sum "{wheel}" | cut -d' ' -f1)" = "{base["wheel_sha256"]}"
+numpy_version=$("{base_env}/bin/python" -I -c 'import numpy; print(numpy.__version__)')
+rm -rf "{env}"
+uv venv --python {PYTHON_VERSION} "{env}"
+uv pip install --link-mode copy --python "{env}/bin/python" "{wheel}" "numpy==$numpy_version"
+sums() {{ {sums}; }}
+test "$(sums "{base_env}")" = "$(sums "{env}")"
+"""
+    print(f"[{aa}] creating A/A copy of {base_env} in WSL (separate file copies of the same wheel)")
+    log = paths.BUILDS / aa / "build.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if wsl_run(script, log=log).returncode != 0:
+        raise RuntimeError(f"[{aa}] creating the WSL A/A copy failed (wheel changed, or not byte-identical); see {log}")
+    info = {
+        **base,
+        "variant": aa,
+        "copy_of": baseline,
+        "link_mode": "copy",
+        "env_root": env,
+        "python_path": f"{env}/bin/python",
+        "built_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    info_path.parent.mkdir(parents=True, exist_ok=True)
     info_path.write_text(json.dumps(info, indent=2))
     return info

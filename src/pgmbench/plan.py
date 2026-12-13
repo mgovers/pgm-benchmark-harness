@@ -92,7 +92,9 @@ class Plan:
     # internal A/A control: a third slot 'control' runs the baseline build in its own process in every trial, so
     # each trial yields an A/B ratio (branch/main) and an A/A ratio (control/main) under identical conditions
     control: bool = False
-    control_env: str | None = None  # env for the control slot (default: <baseline>-aa copy; WSL: the baseline)
+    # env for the control slot (default: <baseline>-aa copy; WSL: the baseline itself). "copy": the <baseline>-aa
+    # file copy also on WSL, where it is not the default so that existing campaigns resume unchanged
+    control_env: str | None = None
     # rep order within a trial: "abba" (legacy: alternating pairs) or "random" (a fresh seeded random permutation
     # of the slots per round: no fixed pattern a branch predictor / cache / frequency governor can lock on to)
     order: str = "abba"
@@ -122,14 +124,18 @@ class Plan:
         candidate, 'control' = baseline again) so the analysis is identical for every pairing."""
         out = {"main": self.baseline, "branch": f"{self.baseline}-aa" if self.aa else self.candidate}
         if self.control:
-            out["control"] = self.control_env or default_control_env(self.baseline)
+            if self.control_env == "copy":
+                out["control"] = f"{self.baseline}-aa"
+            else:
+                out["control"] = self.control_env or default_control_env(self.baseline)
         return out
 
 
 def default_control_env(baseline: str) -> str:
     """Windows, native Linux / macOS: the byte-identical file copy envs/<baseline>-aa (separate DLL / shared
-    object pages, like A/B). WSL: the baseline env itself, in its own process (copies are not implemented there;
-    use control_env for an independent build)."""
+    object pages, like A/B). WSL: the baseline env itself, in its own process; it shares the baseline's code
+    pages, so the candidate alone loads other files and the A/A check cannot see what that costs. New WSL
+    campaigns should set control_env = "copy"."""
     from pgmbench.build import aa_env_name, load_build_infos
 
     try:
@@ -154,7 +160,7 @@ def _apply(plan: Plan, raw: dict) -> Plan:
         raise ValueError("baseline and candidate are the same variant: use aa = true for an A/A control")
     if plan.aa and plan.control:
         raise ValueError("aa (whole-campaign A/A) and control (internal A/A slot) exclude each other")
-    if plan.control_env is not None:
+    if plan.control_env not in (None, "copy"):
         check_variant_name(plan.control_env)
     if plan.order not in ORDERS:
         raise ValueError(f"order must be one of {ORDERS}")

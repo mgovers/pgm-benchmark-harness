@@ -416,10 +416,42 @@ def test_ensure_aa_env(run: Run, tree) -> None:
     assert B.ensure_aa_env("main")["sha"] == "c" * 40
 
 
-def test_ensure_aa_env_failures(run: Run, tree) -> None:
-    write_build_info("main-gcc", platform="wsl")
-    with pytest.raises(ValueError, match="not implemented for WSL variants"):
+def test_ensure_aa_env_wsl(run: Run, tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts: list[str] = []
+    state = {"rc": 0}
+
+    def fake_wsl_run(script: str, log: Path | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
+        scripts.append(script)
+        return subprocess.CompletedProcess([], state["rc"] if log is not None else 0)
+
+    monkeypatch.setattr(B, "wsl_run", fake_wsl_run)
+    write_build_info(
+        "main-gcc",
+        platform="wsl",
+        wheel="w.whl",
+        wheel_sha256="abc",
+        env_root="/home/u/pgmbench/envs/main-gcc",
+        python_path="/home/u/pgmbench/envs/main-gcc/bin/python",
+        wsl_home="/home/u",
+    )
+    info = B.ensure_aa_env("main-gcc")
+    assert info["variant"] == "main-gcc-aa" and info["copy_of"] == "main-gcc" and info["link_mode"] == "copy"
+    assert info["env_root"] == "/home/u/pgmbench/envs/main-gcc-aa"
+    assert info["python_path"] == "/home/u/pgmbench/envs/main-gcc-aa/bin/python"
+    s = scripts[0]
+    assert "--link-mode copy" in s and "/home/u/pgmbench/builds/main-gcc/dist/w.whl" in s and '= "abc"' in s
+    # reused: same wheel and the env exists in WSL (only the `test -x` check runs)
+    assert B.ensure_aa_env("main-gcc")["copy_of"] == "main-gcc"
+    assert len(scripts) == 2 and scripts[1].startswith("test -x")
+    # wheel changed, or the copy is not byte-identical: the script fails
+    p = paths.build_info_path("main-gcc-aa")
+    p.write_text(json.dumps({**json.loads(p.read_text()), "wheel_sha256": "old"}))
+    state["rc"] = 1
+    with pytest.raises(RuntimeError, match="WSL A/A copy failed"):
         B.ensure_aa_env("main-gcc")
+
+
+def test_ensure_aa_env_failures(run: Run, tree) -> None:
     _baseline_env()
     (paths.BUILDS / "main" / "dist" / "w.whl").write_bytes(b"tampered")
     with pytest.raises(RuntimeError, match="does not match"):

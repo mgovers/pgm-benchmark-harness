@@ -28,6 +28,7 @@ rep_timeout_factor = 15
 validate_samples = 32
 cost_budget = 2e4
 control = true
+control_env = "copy"  # the control is a file copy of the baseline also on WSL (see plan.Plan.control_env)
 order = "random"
 adaptive = true
 max_trials = 10

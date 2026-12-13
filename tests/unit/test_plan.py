@@ -87,6 +87,14 @@ def test_slot_envs_aa_and_control(tmp_path: Path) -> None:
     ctl = P.load_plan(str(write_plan(tmp_path, "ctl", {"control": True, "order": "random", "control_env": "other"})))
     assert ctl.slots == ("main", "branch", "control")
     assert ctl.slot_envs["control"] == "other"
+    cp = P.load_plan(
+        str(
+            write_plan(
+                tmp_path, "cp", {"control": True, "order": "random", "baseline": "main-gcc", "control_env": "copy"}
+            )
+        )
+    )
+    assert cp.slot_envs["control"] == "main-gcc-aa"
 
 
 def test_default_control_env(tree) -> None:
