@@ -8,15 +8,17 @@ Per case: raw = ln(A/B ratio) (branch vs main), with an internal control also aa
 from the same trials) and corrected d = raw - aa; without a control d = raw. Cases are grouped by (symmetric,
 calc), model construction (init-only cases) being its own group "init", and within a group by each value of
 method, topology, n_nodes, batch and load_scale with at least `min_cases` cases. A row is a *regression hint*
-only when both its raw and its corrected mean change are above `threshold`, each with z = mean / SE >= `z`: each
-file copy of a build can carry its own offset of ~1-2% on cheap cases, so a corrected change alone can be the
-control copy's offset (and a raw change alone the candidate's, which the control would have shown). A/A rows
-with |change| > threshold at |z| >= `z` are reported as *A/A drift* (environment suspect), without failing.
+when its raw or its corrected mean change is above `threshold` with z = mean / SE >= `z` (either side): each
+file copy of a build can carry its own offset of up to ~2% on cheap cases, so requiring both would let a copy's
+offset mask a real regression (raw +2%, corrected -0.4%). A/A rows with |change| > threshold at |z| >= `z` are
+reported as *A/A drift* (environment suspect), without failing.
 
 The flagged rows and their cases go to results/<campaign>/gate.json; `pgmbench confirm-plan` turns them into
 a *confirm* campaign that re-measures only those cases with more trials. The gate of a confirm campaign
-re-evaluates the same rows (the same cases) on its own trials, and pooled with the original's trials where
-both measured the same way; the chain stops only on a hint that persists.
+re-evaluates the same rows (the same cases) on its own trials (or pooled with the original's, where both
+measured the same way), with the burden of proof reversed: a row *disappeared* only if the upper 90% bound
+(mean + 1.645 SE over its cases) of its raw and of its corrected change are both below `margin`; otherwise it
+persists and the chain stops.
 
 This is a hint to investigate, not a verdict: within a single pass the per-case SE misses run-wide offsets
 (~2% seen between two identical runs), so z is too optimistic. The report has the verdicts.
@@ -60,18 +62,20 @@ MEASURE_KEYS = (
 )
 HEADER = (
     "Gate: hints of a regression, branch vs main. raw = the A/B change; with an internal A/A control also A/A =\n"
-    "control vs main (same trials) and corrected = raw minus A/A. A regression hint needs both raw and corrected\n"
-    "above the threshold, each at z >= zmin: each file copy of a build can carry its own ~1-2% offset on cheap\n"
-    "cases, so one of them alone can be a copy's offset. A hint to investigate, not a verdict: within a pass the\n"
-    "per-case SE misses run-wide offsets, so z is optimistic. Change = geometric mean over the cases of the row\n"
-    "(+-SE), z = mean / SE, n = cases."
+    "control vs main (same trials) and corrected = raw minus A/A. A regression hint is raw OR corrected above\n"
+    "the threshold at z >= zmin (the flag says which): each file copy of a build can carry its own offset of up\n"
+    "to ~2% on cheap cases, which could mask a regression on one side. A hint to investigate, not a verdict:\n"
+    "within a pass the per-case SE misses run-wide offsets, so z is optimistic. Change = geometric mean over the\n"
+    "cases of the row (+-SE), z = mean / SE, n = cases."
 )
 CONFIRM_HEADER = (
     "Confirm gate: the hint rows of {orig}, re-measured here with more trials ({basis} decides).\n"
-    "A row persists if raw and corrected are both still above the threshold, each at z >= zmin; else it\n"
-    "disappeared with more data. 'too few cases' (fewer usable cases than min_cases) counts as not resolved."
+    "A row disappeared with more data only if it is shown small: the upper 90% bound (ub90 = mean + 1.645 SE\n"
+    "over its cases) of raw and of corrected are both below the margin; otherwise it PERSISTS. 'too few cases'\n"
+    "(fewer usable cases than min_cases) counts as not resolved."
 )
 S = stats.Settings(preliminary=True)
+Z90 = 1.645  # one-sided 90% normal quantile: upper bound of a row's mean change in the confirm round
 
 
 def _row(x: np.ndarray) -> tuple[float, float, float]:
@@ -79,6 +83,10 @@ def _row(x: np.ndarray) -> tuple[float, float, float]:
     m = float(np.mean(x))
     se = max(float(np.std(x, ddof=1)) / math.sqrt(len(x)), 1e-12) if len(x) > 1 else math.inf
     return m, se, m / se
+
+
+def _pct(x: float) -> str:
+    return f"{100 * x:+.1f}%" if math.isfinite(x) else "inf"
 
 
 def _fmt(m: float, se: float) -> str:
@@ -156,25 +164,34 @@ def gate_table(campaign: str, min_cases: int = 5) -> pd.DataFrame:
     return rows_table(case_values([load(campaign)]), min_cases)
 
 
-def is_hint(r, threshold: float, z: float) -> bool:
-    """Raw and corrected change both above the threshold, each at z >= `z` (a row / dict of `_stats`)."""
-    return bool(
-        math.expm1(r["mean"]) > threshold and r["z"] >= z and math.expm1(r["raw_mean"]) > threshold and r["raw_z"] >= z
-    )
+def ub90(mean: float, se: float | None) -> float:
+    """Upper 90% bound of a row's mean change (as a change, not a log): mean + 1.645 SE (SE None = infinite)."""
+    return math.expm1(mean + Z90 * se) if se is not None and math.isfinite(se) else math.inf
+
+
+def is_small(r, margin: float) -> bool:
+    """The confirm round's criterion (a dict of `_stats`): the upper 90% bounds of the raw and, with a control, the
+    corrected change are both below `margin`."""
+    small = ub90(r["raw_mean"], r.get("raw_se")) < margin
+    return bool(small and ("aa_mean" not in r or ub90(r["mean"], r.get("se")) < margin))
 
 
 def _flags(t: pd.DataFrame, threshold: float, z: float) -> pd.DataFrame:
     t = t.copy()
-    corrected = (np.expm1(t["mean"]) > threshold) & (t["z"] >= z)
-    raw = (np.expm1(t["raw_mean"]) > threshold) & (t["raw_z"] >= z)
-    t["regression"] = corrected & raw
-    # one of the two alone: informative, not failing (with a control; without one raw = corrected)
-    t["corrected_only"] = corrected & ~raw
-    t["raw_only"] = raw & ~corrected
+    t["hint_corrected"] = (np.expm1(t["mean"]) > threshold) & (t["z"] >= z)
+    t["hint_raw"] = (np.expm1(t["raw_mean"]) > threshold) & (t["raw_z"] >= z)
+    t["regression"] = t["hint_corrected"] | t["hint_raw"]
     t["drift"] = False
     if "aa_mean" in t:
         t["drift"] = (np.abs(np.expm1(t["aa_mean"])) > threshold) & (np.abs(t["aa_z"]) >= z)
     return t
+
+
+def _trigger(r, has_aa: bool, fmt: str = "{}") -> str:
+    """Which side(s) raised a hint: "raw", "corrected" or "raw+corrected" ("" without a control: raw = corrected)."""
+    if not has_aa:
+        return ""
+    return fmt.format("+".join(k for k, on in (("raw", r["hint_raw"]), ("corrected", r["hint_corrected"])) if on))
 
 
 def _subset(r) -> str:
@@ -210,14 +227,15 @@ class GateResult:
 
 
 def evaluate(
-    name: str, threshold: float = 0.01, z: float = 3.0, min_cases: int = 5, pooled: bool = False
+    name: str, threshold: float = 0.01, z: float = 3.0, min_cases: int = 5, pooled: bool = False, margin: float = 0.02
 ) -> GateResult:
     """The gate of one campaign, without writing anything (FileNotFoundError if there is no campaign)."""
     camp = load(name)
     rule = f"threshold {100 * threshold:g}%, z >= {z:g}, >= {min_cases} cases per row"
     data: dict = {"campaign": name, "threshold": threshold, "z": z, "min_cases": min_cases}
     if (camp.meta.get("plan") or {}).get("plan", {}).get("confirm_of"):
-        return _evaluate_confirm(camp, data, rule, pooled)
+        data["margin"] = margin
+        return _evaluate_confirm(camp, data, f"ub90 < margin {100 * margin:g}%, >= {min_cases} cases per row", pooled)
     lines = [f"== {name}", HEADER, ""]
     t = rows_table(case_values([camp]), min_cases)
     data.update(rows=[], case_ids=[], drift=0)
@@ -226,25 +244,20 @@ def evaluate(
         return GateResult("\n".join(lines) + "\n", data, 0)
     t = _flags(t, threshold, z)
     has_aa = "aa_mean" in t
-    show = t[(t["dim"] == "all") | t["regression"] | t["corrected_only"] | t["raw_only"] | t["drift"]]
+    show = t[(t["dim"] == "all") | t["regression"] | t["drift"]]
     lines.append(
         f"{'group':12} {'subset':24} {'raw change':>16} {'z':>6}  {'A/A':>16} {'z':>6}  "
         f"{'corrected':>16} {'z':>6} {'n':>5}  flag"
     )
     for r in show.to_dict("records"):
         aa = f"{_fmt(r['aa_mean'], r['aa_se']):>16} {r['aa_z']:6.1f}" if has_aa else f"{'':16} {'':6}"
-        flags = (
-            ("REGRESSION HINT", r["regression"]),
-            ("corrected only", r["corrected_only"]),
-            ("raw only", r["raw_only"]),
-            ("A/A drift", r["drift"]),
-        )
+        flags = (("REGRESSION HINT" + _trigger(r, has_aa, " ({})"), r["regression"]), ("A/A drift", r["drift"]))
         flag = ", ".join(f for f, on in flags if on)
         lines.append(
             f"{r['sym'] + ' ' + r['group']:12} {_subset(r):24} {_fmt(r['raw_mean'], r['raw_se']):>16} "
             f"{r['raw_z']:6.1f}  {aa}  {_fmt(r['mean'], r['se']):>16} {r['z']:6.1f} {r['n']:5d}  {flag}".rstrip()
         )
-    hints = [_row_json(r) for r in t[t["regression"]].to_dict("records")]
+    hints = [_row_json(r) | {"trigger": _trigger(r, has_aa)} for r in t[t["regression"]].to_dict("records")]
     n_drift = int(t["drift"].sum())
     data.update(rows=hints, case_ids=_union(hints), drift=n_drift)
     lines += ["", f"{len(hints)} regression hint(s), {n_drift} A/A drift warning(s) ({rule})"]
@@ -266,7 +279,7 @@ def poolable(a: dict, b: dict) -> str | None:
 
 
 def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> GateResult:
-    threshold, z, min_cases = data["threshold"], data["z"], data["min_cases"]
+    margin, min_cases = data["margin"], data["min_cases"]
     plan = camp.meta["plan"]["plan"]
     orig_name, orig_rows = plan["confirm_of"], plan.get("confirm_rows") or []
     own = case_values([camp])
@@ -286,7 +299,8 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
     if note:
         lines += [note, ""]
     lines.append(
-        f"{'group':12} {'subset':24} {'':9} {'raw change':>16} {'z':>6}  {'corrected':>16} {'z':>6} {'n':>5}  result"
+        f"{'group':12} {'subset':24} {'':9} {'raw change':>16} {'z':>6} {'ub90':>7}  {'corrected':>16} {'z':>6}"
+        f" {'ub90':>7} {'n':>5}  result"
     )
     out_rows = []
     for o in orig_rows:
@@ -296,11 +310,11 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
         for label, c in (("confirm", own), ("pooled", both)):
             sub = c[c.index.isin(ids)] if c is not None and not c.empty else None
             if sub is not None and len(sub) >= min_cases:
-                res[label] = {k: _clean(v) for k, v in _stats(sub).items()}
+                st = _stats(sub)
+                st["raw_ub90"], st["ub90"] = ub90(st["raw_mean"], st["raw_se"]), ub90(st["mean"], st["se"])
+                res[label] = {k: _clean(v) for k, v in st.items()}
         decide = res.get(basis)
-        res["status"] = (
-            "too few cases" if decide is None else "persists" if is_hint(decide, threshold, z) else "disappeared"
-        )
+        res["status"] = "too few cases" if decide is None else "disappeared" if is_small(decide, margin) else "persists"
         out_rows.append(res)
         head = f"{o['sym'] + ' ' + o['group']:12} {o['subset']:24}"
         for i, label in enumerate(("original", "confirm", "pooled")):
@@ -310,9 +324,10 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
             cells = "  (too few cases)"
             if r is not None:
                 se, raw_se = (r.get("se") or math.inf), (r.get("raw_se") or math.inf)
+                raw_ub, ub = (_pct(ub90(r["raw_mean"], r.get("raw_se"))), _pct(ub90(r["mean"], r.get("se"))))
                 cells = (
-                    f" {_fmt(r['raw_mean'], raw_se):>16} {r['raw_z']:6.1f}  {_fmt(r['mean'], se):>16} {r['z']:6.1f}"
-                    f" {r['n']:5d}"
+                    f" {_fmt(r['raw_mean'], raw_se):>16} {r['raw_z']:6.1f} {raw_ub:>7}  {_fmt(r['mean'], se):>16}"
+                    f" {r['z']:6.1f} {ub:>7} {r['n']:5d}"
                 )
             tail = f"  {'PERSISTS' if res['status'] == 'persists' else res['status']}" if i == 0 else ""
             lines.append(f"{head if i == 0 else '':37} {label:9}{cells}{tail}")
@@ -333,7 +348,12 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
 
 
 def gate(
-    campaigns: list[str], threshold: float = 0.01, z: float = 3.0, min_cases: int = 5, pooled: bool = False
+    campaigns: list[str],
+    threshold: float = 0.01,
+    z: float = 3.0,
+    min_cases: int = 5,
+    pooled: bool = False,
+    margin: float = 0.02,
 ) -> int:
     """Print (and write to results/<campaign>/gate.txt and gate.json) the gate of each campaign. Exit code 1 if any
     campaign has a regression hint (a confirm campaign: a hint that persists or is unresolved), 2 if a campaign
@@ -341,7 +361,7 @@ def gate(
     code = 0
     for name in campaigns:
         try:
-            res = evaluate(name, threshold, z, min_cases, pooled)
+            res = evaluate(name, threshold, z, min_cases, pooled, margin)
         except FileNotFoundError as e:
             print(f"{name}: no campaign database ({e})")
             code = max(code, 2)

@@ -130,9 +130,10 @@ def main(argv: list[str] | None = None) -> None:
 
     p_gate = sub.add_parser(
         "gate",
-        help="fail-fast check between stages: exit 1 on hints of a regression (branch vs main both raw and minus "
-        "the internal A/A control); a hint to investigate, not a verdict. Writes results/<campaign>/gate.txt and "
-        "gate.json (the hint rows and their cases). On a confirm campaign: exit 1 if a hint persists",
+        help="fail-fast check between stages: exit 1 on hints of a regression (branch vs main raw or minus the "
+        "internal A/A control); a hint to investigate, not a verdict. Writes results/<campaign>/gate.txt and "
+        "gate.json (the hint rows and their cases). On a confirm campaign: exit 1 unless every hint row is shown "
+        "small (upper 90%% bound of raw and corrected change below --margin)",
     )
     p_gate.add_argument("campaign", nargs="+", help="campaign name(s)")
     p_gate.add_argument("--threshold", type=float, default=0.01, help="change that counts (0.01 = 1%%)")
@@ -144,11 +145,19 @@ def main(argv: list[str] | None = None) -> None:
         help="confirm campaigns: decide on the confirm trials pooled with the original's (default: the confirm "
         "trials alone, independent of the data that raised the hint)",
     )
+    p_gate.add_argument(
+        "--margin",
+        type=float,
+        default=0.02,
+        help="confirm campaigns: a hint row disappeared only if the upper 90%% bound of its raw and corrected "
+        "change are below this (0.02 = 2%%, the report's equivalence margin)",
+    )
 
     p_conf = sub.add_parser(
         "confirm-plan",
         help="write the plan of a confirm campaign from results/<campaign>/gate.json: the campaign's frozen plan "
-        "restricted to the cases of its hint rows, with more passes",
+        "restricted to the cases of its hint rows, with more passes. Its gate keeps a hint unless the confirm "
+        "data shows it small (upper 90%% bound below `gate --margin`)",
     )
     p_conf.add_argument("campaign")
     p_conf.add_argument(
@@ -257,7 +266,14 @@ def main(argv: list[str] | None = None) -> None:
         from pgmbench.analysis.gate import gate
 
         raise SystemExit(
-            gate(args.campaign, threshold=args.threshold, z=args.z, min_cases=args.min_cases, pooled=args.pooled)
+            gate(
+                args.campaign,
+                threshold=args.threshold,
+                z=args.z,
+                min_cases=args.min_cases,
+                pooled=args.pooled,
+                margin=args.margin,
+            )
         )
     elif args.command == "confirm-plan":
         from pgmbench.analysis.gate import write_confirm_plan

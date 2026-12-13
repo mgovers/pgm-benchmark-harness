@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -76,28 +77,42 @@ def test_gate_command(tree) -> None:
     assert e.value.code == 1
 
 
-def test_hint_needs_raw_and_corrected(tree, capsys: pytest.CaptureFixture[str]) -> None:
-    # the control copy runs 2% fast: corrected = raw + 2%. se / init (raw 0) are hints of the control's offset only
+def test_hint_on_either_side(tree, capsys: pytest.CaptureFixture[str]) -> None:
+    # the control copy runs 2% fast: corrected = raw + 2%. se / init (raw 0) are hints on the corrected side
     make_campaign("off", trials=1, control=True, control_offset=-0.02)
     t = G.gate_table("off")
     assert {"raw_mean", "raw_se", "raw_z", "case_ids"} <= set(t.columns)
     se = t[(t["sym"] == "sym") & (t["group"] == "se") & (t["dim"] == "all")].iloc[0]
     assert se["raw_mean"] == pytest.approx(0.0, abs=0.003) and se["mean"] == pytest.approx(0.02, abs=0.003)
     assert se["mean"] == pytest.approx(se["raw_mean"] - se["aa_mean"])
-    assert G.gate(["off"]) == 1  # pf.newton_raphson: raw +6%, corrected +8%
+    assert G.gate(["off"]) == 1
     out = capsys.readouterr().out
-    assert "corrected only" in out and "raw change" in out and "corrected" in out
+    assert "REGRESSION HINT (raw+corrected)" in out and "REGRESSION HINT (corrected)" in out and "raw change" in out
     data = json.loads((paths.RESULTS / "off" / "gate.json").read_text(encoding="utf-8"))
-    assert data["rows"] and {r["group"] for r in data["rows"]} == {"pf"}
-    assert all(r["subset"] == "method=newton_raphson" for r in data["rows"])
+    by = {(r["sym"], r["group"], r["subset"]): r for r in data["rows"]}
+    assert by[("sym", "pf", "method=newton_raphson")]["trigger"] == "raw+corrected"  # raw +6%, corrected +8%
+    assert by[("sym", "se", "all")]["trigger"] == "corrected" and ("sym", "init", "all") in by
     assert data["case_ids"] == sorted({c for r in data["rows"] for c in r["case_ids"]})
-    assert all(c.startswith("pf.newton_raphson.") for c in data["case_ids"])
-    # the control copy runs 6% slow: pf.newton_raphson corrected ~0, raw +6% -> "raw only", no hint
+    # the control copy runs 6% slow: pf.newton_raphson corrected ~0 but raw +6%: still a hint (raw side), as an
+    # offset of the control copy must not mask a regression
     make_campaign("slowctl", trials=1, control=True, control_offset=0.06)
-    assert G.gate(["slowctl"]) == 0
-    out = capsys.readouterr().out
-    assert "raw only" in out and "REGRESSION HINT" not in out
-    assert json.loads((paths.RESULTS / "slowctl" / "gate.json").read_text(encoding="utf-8"))["rows"] == []
+    assert G.gate(["slowctl"]) == 1
+    assert "REGRESSION HINT (raw)" in capsys.readouterr().out
+    rows = json.loads((paths.RESULTS / "slowctl" / "gate.json").read_text(encoding="utf-8"))["rows"]
+    assert rows and all(r["trigger"] == "raw" for r in rows)
+    assert {r["subset"] for r in rows} >= {"method=newton_raphson"}
+
+
+def test_is_small() -> None:
+    assert G.ub90(0.01, 0.01) == pytest.approx(math.expm1(0.01 + 1.645 * 0.01))
+    assert G.ub90(0.0, None) == math.inf and G.ub90(0.0, math.inf) == math.inf
+    small = {"raw_mean": 0.0, "raw_se": 0.001, "mean": 0.0, "se": 0.001, "aa_mean": 0.0}
+    assert G.is_small(small, 0.02)
+    # a mean near zero is not enough: too uncertain (raw or corrected side) -> persists
+    assert not G.is_small({**small, "raw_se": 0.02}, 0.02)
+    assert not G.is_small({**small, "se": 0.02}, 0.02)
+    assert G.is_small({k: v for k, v in {**small, "se": 0.02}.items() if k != "aa_mean"}, 0.02)  # no control
+    assert not G.is_small({**small, "raw_mean": 0.019}, 0.02)  # bound above the margin
 
 
 def test_no_control_raw_is_corrected(tree) -> None:
@@ -154,16 +169,21 @@ def test_confirm_gate(tree, tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     assert "Confirm gate: the hint rows of orig" in out and "PERSISTS" in out and "pooled" in out
     data = json.loads((paths.RESULTS / "orig-confirm" / "gate.json").read_text(encoding="utf-8"))
     assert data["confirm_of"] == "orig" and data["pooled_with_original"] and data["basis"] == "confirm"
-    assert len(data["rows"]) == len(raw["plan"]["confirm_rows"]) and data["case_ids"] == raw["plan"]["case_ids"]
-    r = data["checked"][0]
-    assert r["status"] == "persists" and r["confirm"]["n"] == r["original"]["n"]
+    nr = [r for r in data["checked"] if r["subset"] == "method=newton_raphson"]
+    assert nr and all(r["status"] == "persists" for r in nr)
+    assert set(data["case_ids"]) >= {c for r in nr for c in r["case_ids"]}
+    r = nr[0]
+    assert r["confirm"]["n"] == r["original"]["n"] and r["confirm"]["raw_ub90"] > r["confirm"]["raw_mean"] > 0.05
     assert r["pooled"]["mean"] == pytest.approx(r["confirm"]["mean"], abs=0.005)
-    # gone with more data: no effect in the confirm trials. Pooled with the one original trial it still shows
+    assert "ub90" in out
+    # gone with more data: no effect in the confirm trials (bounds below the 2% margin). Pooled with the one
+    # original trial (+6% on pf.newton_raphson) the mean is ~1.5%: small enough at 2%, not at a 1% margin
     make_campaign("gone", raw=raw, trials=3, control=True, errors=False, effect=lambda c: (0.0, 0.002))
     assert G.gate(["gone"]) == 0
     out = capsys.readouterr().out
     assert "0 hint(s) persist, 0 unresolved (too few cases)" in out and "disappeared with more data" in out
-    assert G.evaluate("gone", pooled=True).code == 1
+    assert G.evaluate("gone", margin=0.01).code == 0
+    assert G.evaluate("gone", pooled=True, margin=0.01).code == 1
     assert "pooled data decides" in G.evaluate("gone", pooled=True).text
     # too few usable cases: unresolved, the chain must stop
     res = G.evaluate("gone", min_cases=1000)
@@ -189,5 +209,5 @@ def test_gate_command_pooled(tree, tmp_path: Path) -> None:
         cli.main(["gate", "gone"])
     assert e.value.code == 0
     with pytest.raises(SystemExit) as e:
-        cli.main(["gate", "gone", "--pooled"])
+        cli.main(["gate", "gone", "--pooled", "--margin", "0.01"])
     assert e.value.code == 1
