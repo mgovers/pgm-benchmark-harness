@@ -28,6 +28,7 @@ import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import psutil
@@ -57,6 +58,39 @@ def git_state(repo: Path) -> dict:
         }
     except OSError, subprocess.SubprocessError:
         return {}
+
+
+def inferred_harness_commit(meta: dict, repo: Path | None = None) -> str | None:
+    """Harness commit of a campaign created before its git state was recorded (meta ``repro``): the newest commit,
+    by author date, not after the campaign's creation, provided its worker files have the recorded worker code
+    fingerprint (otherwise the tree was dirty then: None). Uncommitted changes outside the worker cannot be seen,
+    hence "inferred". None if it cannot be told (no creation time / fingerprint, no git)."""
+    created, fp = meta.get("created_at"), meta.get("harness")
+    if not created or not fp:
+        return None
+    return _infer_commit(str(repo or paths.ROOT), str(created), tuple(sorted(fp.items())))
+
+
+@functools.lru_cache(maxsize=64)
+def _infer_commit(repo: str, created: str, fingerprint: tuple[tuple[str, str], ...]) -> str | None:
+    def git(*args: str) -> bytes:
+        return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, timeout=30).stdout
+
+    worker = paths.WORKER_MAIN.parent.relative_to(paths.ROOT).as_posix()
+    try:
+        when = datetime.fromisoformat(created).astimezone()  # recorded as naive local time
+        for line in git("log", "--format=%H %aI", "HEAD").decode().splitlines():
+            sha, date = line.split(" ", 1)
+            if datetime.fromisoformat(date) > when:
+                continue
+            for name, digest in fingerprint:
+                data = git("show", f"{sha}:{worker}/{name}").replace(b"\r\n", b"\n")
+                if hashlib.sha256(data).hexdigest()[:16] != digest:
+                    return None
+            return sha
+    except OSError, subprocess.SubprocessError, ValueError:
+        pass
+    return None
 
 
 def cpu_model() -> str | None:
@@ -465,6 +499,9 @@ def describe_machine(meta: dict, sessions=None) -> list[Field]:
         fields.append(
             ("harness commit", f"{g['sha']}{' (dirty)' if g.get('dirty') else ' (clean)'} on {g.get('branch')}", "")
         )
+    elif sha := inferred_harness_commit(meta):
+        note = "inferred: not recorded then; the newest commit before the campaign's creation, with its worker code"
+        fields.append(("harness commit", sha, note))
     else:
         fields.append(("harness commit", None, "the worker code fingerprint identifies the measurement code"))
     hf = meta.get("harness")
@@ -506,5 +543,9 @@ def overview_line(meta: dict) -> str:
     )
     npy = rt.get("numpy_version") or b0.get("numpy_pin") or _env_numpy(b0) or "?"
     g = (meta.get("repro") or {}).get("harness_git") or {}
-    harness = f"{g['sha'][:10]}{'+dirty' if g.get('dirty') else ''}" if g.get("sha") else "?"
+    if g.get("sha"):
+        harness = f"{g['sha'][:10]}{'+dirty' if g.get('dirty') else ''}"
+    else:
+        sha = inferred_harness_commit(meta)
+        harness = f"≈{sha[:10]}" if sha else "?"
     return f"{shas} · {comp} · Python {py} · numpy {npy} · harness {harness}"

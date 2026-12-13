@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -484,6 +486,50 @@ def test_describe_machine_older_campaign(monkeypatch: pytest.MonkeyPatch) -> Non
     assert repro._bench_cpus(pd.DataFrame({"host": ["{}"]})) is None
     assert repro._bench_cpus(pd.DataFrame({"bench_cpu": [None]})) is None
     assert repro._hosts(pd.DataFrame({"bench_cpu": [1]})) == []
+
+
+def _commit(r: Path, files: dict[str, str], date: str) -> str:
+    for name, text in files.items():
+        f = r / "src" / "pgmbench" / "worker" / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(text.encode())
+    env = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": "2030-01-01T00:00:00+00:00"}
+    REAL_RUN(["git", "-C", str(r), "add", "."], check=True, capture_output=True)
+    REAL_RUN(["git", "-C", str(r), "commit", "-q", "-m", "c"], check=True, capture_output=True, env=os.environ | env)
+    return REAL_RUN(
+        ["git", "-C", str(r), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _fp(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()[:16]
+
+
+def test_inferred_harness_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repro._infer_commit.cache_clear()
+    r = tmp_path / "repo"
+    r.mkdir()
+    for args in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"]):
+        REAL_RUN(["git", "-C", str(r), *args], check=True, capture_output=True)
+    # author dates count (history rewrites move committer dates); naive creation times are local time
+    first = _commit(r, {"main.py": "v1\r\n"}, "2026-01-01T10:00:00+00:00")
+    _commit(r, {"main.py": "v2"}, "2026-01-03T10:00:00+00:00")
+    local = lambda iso: datetime.fromisoformat(iso).astimezone().replace(tzinfo=None).isoformat()
+    meta = {"created_at": local("2026-01-02T10:00:00+00:00"), "harness": {"main.py": _fp("v1\r\n")}}
+    assert repro.inferred_harness_commit(meta, r) == first
+    # the newest commit before creation has other worker code (a dirty tree then): cannot tell
+    assert repro.inferred_harness_commit(meta | {"harness": {"main.py": _fp("v0")}}, r) is None
+    # created before any commit, no creation time / fingerprint, a bad date, no repository
+    assert repro.inferred_harness_commit(meta | {"created_at": local("2025-12-31T10:00:00+00:00")}, r) is None
+    assert repro.inferred_harness_commit({"harness": meta["harness"]}, r) is None
+    assert repro.inferred_harness_commit({"created_at": meta["created_at"]}, r) is None
+    assert repro.inferred_harness_commit(meta | {"created_at": "not a date"}, r) is None
+    assert repro.inferred_harness_commit(meta, tmp_path / "nothing") is None
+    # shown in the overview line and the machine description
+    monkeypatch.setattr(repro, "inferred_harness_commit", lambda m, repo=None: "e" * 40 if m.get("harness") else None)
+    assert repro.overview_line({"harness": {"x": "y"}}).endswith(f"harness ≈{'e' * 10}")
+    f = _fields(repro.describe_machine({"harness": {"main.py": "1" * 16}}))
+    assert f["harness commit"][0] == "e" * 40 and f["harness commit"][1].startswith("inferred")
 
 
 def test_overview_line(tree) -> None:

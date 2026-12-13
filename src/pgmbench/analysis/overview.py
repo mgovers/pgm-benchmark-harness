@@ -185,7 +185,9 @@ def build_overview(campaigns: list[str], s: stats.Settings, name: str = "overvie
     if repro_lines:
         parts.append(
             "<p class=small><b>Reproducibility</b> (PGM commits, compiler, Python / numpy, harness commit; "
-            "? = not recorded; full record on each campaign's report):<br>" + "<br>".join(repro_lines) + "</p>"
+            "? = not recorded, ≈ = inferred; full record on each campaign's report):<br>"
+            + "<br>".join(repro_lines)
+            + "</p>"
         )
 
     # changes side by side
