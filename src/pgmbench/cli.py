@@ -152,6 +152,13 @@ def main(argv: list[str] | None = None) -> None:
         help="confirm campaigns: a hint row disappeared only if the upper 90%% bound of its raw and corrected "
         "change are below this (0.02 = 2%%, the report's equivalence margin)",
     )
+    p_gate.add_argument(
+        "--accept",
+        type=Path,
+        default=None,
+        help="TOML file of hint rows accepted after an investigation (default results/gate-ok/accept.toml): such a "
+        "row is shown but does not count while its change stays within the entry's max_change",
+    )
 
     p_conf = sub.add_parser(
         "confirm-plan",
@@ -273,6 +280,7 @@ def main(argv: list[str] | None = None) -> None:
                 min_cases=args.min_cases,
                 pooled=args.pooled,
                 margin=args.margin,
+                accept=args.accept,
             )
         )
     elif args.command == "confirm-plan":

@@ -246,3 +246,61 @@ def test_copy_rotation_widens_row_se(tree, capsys: pytest.CaptureFixture[str]) -
     assert G.poolable(camp.meta, camp.meta) is None
     other = {**camp.meta, "plan": {**camp.meta["plan"], "plan": {**camp.meta["plan"]["plan"], "copies": 2}}}
     assert "copies" in (G.poolable(camp.meta, other) or "")
+
+
+def _accept(tmp_path: Path, *entries: str) -> Path:
+    f = tmp_path / "accept.toml"
+    f.write_text(G.ACCEPT_HELP + "".join(f"\n[[accept]]\n{e}\n" for e in entries), encoding="utf-8")
+    return f
+
+
+def test_accepted_rows(tree, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    make_campaign("c", trials=1, control=True)
+    row = 'row = "sym  pf method=newton_raphson"\nreason = "layout, see notes"'  # whitespace is normalised
+    assert G.load_acceptances(tmp_path / "none.toml") == []
+    # the only hint rows are the 6% newton_raphson ones: accept the sym one, the asym one stays a hint
+    hints = G.evaluate("c").data["rows"]
+    assert {r["subset"] for r in hints} == {"method=newton_raphson"} and {r["sym"] for r in hints} == {"sym", "asym"}
+    acc = G.load_acceptances(_accept(tmp_path, f'campaign = "c*"\n{row}\nmax_change = 0.1'))
+    res = G.evaluate("c", acceptances=acc)
+    assert [r["sym"] for r in res.data["rows"]] == ["asym"] and res.code == 1
+    assert [(r["subset"], r["reason"]) for r in res.data["accepted"]] == [
+        ("method=newton_raphson", "layout, see notes")
+    ]
+    assert "accepted regression hint" in res.text and "accepted: sym pf method=newton_raphson (<= 10%)" in res.text
+    # both rows accepted (CLI --accept): exit 0, nothing to confirm
+    both = 'campaign = "c"\nrow = "asym pf method=newton_raphson"\nreason = "same"\nmax_change = 0.1'
+    f = _accept(tmp_path, f'campaign = "c*"\n{row}\nmax_change = 0.1', both)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["gate", "c", "--accept", str(f)])
+    assert e.value.code == 0
+    assert json.loads((paths.RESULTS / "c" / "gate.json").read_text(encoding="utf-8"))["case_ids"] == []
+    # a row that got worse than max_change (default 3%), another campaign or another row: still a hint
+    for entry in (f'campaign = "c"\n{row}', f'campaign = "d*"\n{row}\nmax_change = 0.1'):
+        assert len(G.evaluate("c", acceptances=G.load_acceptances(_accept(tmp_path, entry))).data["rows"]) == 2
+    # the default file under results/gate-ok; a broken entry is an error (exit 2)
+    (paths.RESULTS / "gate-ok").mkdir(exist_ok=True)
+    G.accept_file().write_text('[[accept]]\ncampaign = "c"\n', encoding="utf-8")
+    capsys.readouterr()
+    assert G.gate(["c"]) == 2 and "lacks row, reason" in capsys.readouterr().out
+    G.accept_file().write_text("[[accept]\n", encoding="utf-8")
+    assert G.gate(["c"]) == 2
+
+
+def test_accepted_rows_confirm(tree, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    raw = _confirm(tmp_path)
+    make_campaign("orig-confirm", raw=raw, trials=3, control=True, errors=False)
+    rows = G.evaluate("orig-confirm").data["rows"]
+    entries = [
+        f'campaign = "orig"\nrow = "{r["sym"]} {r["group"]} {r["subset"]}"\nreason = "known"\nmax_change = 0.1'
+        for r in rows
+    ]
+    capsys.readouterr()
+    assert G.gate(["orig-confirm"], accept=_accept(tmp_path, *entries)) == 0
+    out = capsys.readouterr().out
+    assert "accepted (persists)" in out and f"{len(rows)} persisting row(s) accepted" in out
+    data = json.loads((paths.RESULTS / "orig-confirm" / "gate.json").read_text(encoding="utf-8"))
+    assert data["rows"] == [] and len(data["accepted"]) == len(rows)
+    # matched by the original's name, not the confirm campaign's
+    other = [e.replace('"orig"', '"orig-confirm"') for e in entries]
+    assert G.gate(["orig-confirm"], accept=_accept(tmp_path, *other)) == 1

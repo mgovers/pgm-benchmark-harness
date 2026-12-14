@@ -23,6 +23,12 @@ persists and the chain stops.
 This is a hint to investigate, not a verdict: within a single pass the per-case SE misses run-wide offsets
 (~2% seen between two identical runs), so z is too optimistic. The report has the verdicts.
 
+Accepted rows: a hint that was investigated and found harmless (e.g. a code-layout effect) can be accepted per row
+in results/gate-ok/accept.toml (`ACCEPT_HELP`), so that it does not stop every later step of a staged run. An
+accepted row is still shown (flag "accepted"), but does not count as a hint, and only while its raw and corrected
+change stay at or below the entry's `max_change`: a known row that gets worse is a hint again, and any other row
+is unaffected.
+
 Copy rotation (plan key ``copies`` > 1): a row's SE is the SD across its cases / sqrt(n), which cannot see an
 offset common to all cases. The mean offset of each slot's k file copies is one (stats.copy_bias_var), so it is
 added in quadrature: SE^2 = SD^2 / n + var_copies, with var_copies per value (raw: branch vs main, A/A: control vs
@@ -34,8 +40,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import fnmatch
 import json
 import math
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -81,6 +89,14 @@ CONFIRM_HEADER = (
     "over its cases) of raw and of corrected are both below the margin; otherwise it PERSISTS. 'too few cases'\n"
     "(fewer usable cases than min_cases) counts as not resolved."
 )
+ACCEPT_HELP = """\
+# Gate rows accepted after an investigation (`pgmbench gate`). One [[accept]] table per row:
+#   campaign   = glob on the campaign name (a confirm campaign matches by its original's name)
+#   row        = "<sym> <group> <subset>", as the gate prints it, e.g. "sym sc topology=heavily meshed"
+#   max_change = accepted only while the raw and the corrected change are at or below this (0.03 = 3%)
+#   reason     = why (shown in gate.txt; keep the evidence here or in a file next to this one)
+"""
+DEFAULT_MAX_CHANGE = 0.03
 S = stats.Settings(preliminary=True)
 Z90 = 1.645  # one-sided 90% normal quantile: upper bound of a row's mean change in the confirm round
 
@@ -232,6 +248,54 @@ def _subset(r) -> str:
     return "all" if r["dim"] == "all" else f"{r['dim']}={r['value']}"
 
 
+@dataclasses.dataclass(frozen=True)
+class Acceptance:
+    campaign: str
+    row: str
+    max_change: float
+    reason: str
+
+
+def accept_file() -> Path:
+    return paths.RESULTS / "gate-ok" / "accept.toml"
+
+
+def load_acceptances(path: Path | None = None) -> list[Acceptance]:
+    """The [[accept]] entries of `path` (default results/gate-ok/accept.toml; none if it does not exist). ValueError
+    on an entry without campaign, row or reason."""
+    path = path or accept_file()
+    if not path.exists():
+        return []
+    out = []
+    for i, e in enumerate(tomllib.loads(path.read_text(encoding="utf-8")).get("accept", [])):
+        missing = [k for k in ("campaign", "row", "reason") if not e.get(k)]
+        if missing:
+            raise ValueError(f"{path}: accept entry {i + 1} lacks {', '.join(missing)}")
+        row = " ".join(str(e["row"]).split())
+        out.append(Acceptance(str(e["campaign"]), row, float(e.get("max_change", DEFAULT_MAX_CHANGE)), e["reason"]))
+    return out
+
+
+def _row_key(r) -> str:
+    return f"{r['sym']} {r['group']} {_subset(r)}"
+
+
+def accepted(acc: list[Acceptance], campaign: str, r) -> Acceptance | None:
+    """The acceptance that covers row `r` (a dict with sym / group / dim / value, raw_mean and mean as logs) of
+    `campaign`, if its raw and corrected change are within the entry's max_change; else None."""
+    key = _row_key(r)
+    for a in acc:
+        if a.row == key and fnmatch.fnmatchcase(campaign, a.campaign):
+            changes = [math.expm1(r[k]) for k in ("raw_mean", "mean") if r.get(k) is not None]
+            if all(c <= a.max_change for c in changes):
+                return a
+    return None
+
+
+def _accept_lines(rows: list[tuple[dict, Acceptance]]) -> list[str]:
+    return [f"accepted: {_row_key(r)} (<= {100 * a.max_change:g}%): {a.reason}" for r, a in rows]
+
+
 def _clean(v):
     """JSON-safe: numpy scalars -> Python, non-finite floats -> None."""
     if isinstance(v, np.generic):
@@ -261,15 +325,24 @@ class GateResult:
 
 
 def evaluate(
-    name: str, threshold: float = 0.01, z: float = 3.0, min_cases: int = 5, pooled: bool = False, margin: float = 0.02
+    name: str,
+    threshold: float = 0.01,
+    z: float = 3.0,
+    min_cases: int = 5,
+    pooled: bool = False,
+    margin: float = 0.02,
+    acceptances: list[Acceptance] | None = None,
 ) -> GateResult:
-    """The gate of one campaign, without writing anything (FileNotFoundError if there is no campaign)."""
+    """The gate of one campaign, without writing anything (FileNotFoundError if there is no campaign).
+    `acceptances`: accepted rows (`load_acceptances`); None = none."""
+    acc = acceptances or []
     camp = load(name)
     rule = f"threshold {100 * threshold:g}%, z >= {z:g}, >= {min_cases} cases per row"
     data: dict = {"campaign": name, "threshold": threshold, "z": z, "min_cases": min_cases}
     if (camp.meta.get("plan") or {}).get("plan", {}).get("confirm_of"):
         data["margin"] = margin
-        return _evaluate_confirm(camp, data, f"ub90 < margin {100 * margin:g}%, >= {min_cases} cases per row", pooled)
+        rule = f"ub90 < margin {100 * margin:g}%, >= {min_cases} cases per row"
+        return _evaluate_confirm(camp, data, rule, pooled, acc)
     lines = [f"== {name}", HEADER, ""]
     extra = copy_vars([camp])
     lines += _copy_note(extra)
@@ -279,6 +352,8 @@ def evaluate(
         lines.append("no usable cases yet")
         return GateResult("\n".join(lines) + "\n", data, 0)
     t = _flags(t, threshold, z)
+    t["accepted"] = [accepted(acc, name, r) if r["regression"] else None for r in t.to_dict("records")]
+    t["hint"] = t["regression"] & t["accepted"].isna()
     has_aa = "aa_mean" in t
     show = t[(t["dim"] == "all") | t["regression"] | t["drift"]]
     lines.append(
@@ -287,16 +362,25 @@ def evaluate(
     )
     for r in show.to_dict("records"):
         aa = f"{_fmt(r['aa_mean'], r['aa_se']):>16} {r['aa_z']:6.1f}" if has_aa else f"{'':16} {'':6}"
-        flags = (("REGRESSION HINT" + _trigger(r, has_aa, " ({})"), r["regression"]), ("A/A drift", r["drift"]))
+        hint = "REGRESSION HINT" + _trigger(r, has_aa, " ({})")
+        flags = ((hint, r["hint"]), (f"accepted {hint.lower()}", r["accepted"] is not None), ("A/A drift", r["drift"]))
         flag = ", ".join(f for f, on in flags if on)
         lines.append(
             f"{r['sym'] + ' ' + r['group']:12} {_subset(r):24} {_fmt(r['raw_mean'], r['raw_se']):>16} "
             f"{r['raw_z']:6.1f}  {aa}  {_fmt(r['mean'], r['se']):>16} {r['z']:6.1f} {r['n']:5d}  {flag}".rstrip()
         )
-    hints = [_row_json(r) | {"trigger": _trigger(r, has_aa)} for r in t[t["regression"]].to_dict("records")]
+    hints = [_row_json(r) | {"trigger": _trigger(r, has_aa)} for r in t[t["hint"]].to_dict("records")]
+    acc_rows = [(r, r["accepted"]) for r in t[t["accepted"].notna()].to_dict("records")]
     n_drift = int(t["drift"].sum())
-    data.update(rows=hints, case_ids=_union(hints), drift=n_drift)
+    data.update(
+        rows=hints,
+        case_ids=_union(hints),
+        drift=n_drift,
+        accepted=[_row_json(r) | {"reason": a.reason, "max_change": a.max_change} for r, a in acc_rows],
+    )
     lines += ["", f"{len(hints)} regression hint(s), {n_drift} A/A drift warning(s) ({rule})"]
+    if acc_rows:
+        lines += [f"{len(acc_rows)} hint row(s) accepted ({accept_file()}):", *_accept_lines(acc_rows)]
     if hints:
         lines.append(f"{len(data['case_ids'])} case(s) in the hint rows (gate.json; `pgmbench confirm-plan {name}`)")
     return GateResult("\n".join(lines) + "\n", data, 1 if hints else 0)
@@ -321,7 +405,7 @@ def poolable(a: dict, b: dict) -> str | None:
     return f"measurement settings differ ({', '.join(diff)})" if diff else None
 
 
-def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> GateResult:
+def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool, acc: list[Acceptance]) -> GateResult:
     margin, min_cases = data["margin"], data["min_cases"]
     plan = camp.meta["plan"]["plan"]
     orig_name, orig_rows = plan["confirm_of"], plan.get("confirm_rows") or []
@@ -347,7 +431,8 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
         f"{'group':12} {'subset':24} {'':9} {'raw change':>16} {'z':>6} {'ub90':>7}  {'corrected':>16} {'z':>6}"
         f" {'ub90':>7} {'n':>5}  result"
     )
-    out_rows = []
+    out_rows: list[dict] = []
+    acc_rows: list[tuple[dict, Acceptance]] = []
     for o in orig_rows:
         ids = set(o["case_ids"])
         res = {k: o[k] for k in ("sym", "group", "dim", "value", "subset", "case_ids")}
@@ -360,6 +445,10 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
                 res[label] = {k: _clean(v) for k, v in st.items()}
         decide = res.get(basis)
         res["status"] = "too few cases" if decide is None else "disappeared" if is_small(decide, margin) else "persists"
+        a = accepted(acc, orig_name, res | (decide or {})) if res["status"] == "persists" else None
+        if a is not None:
+            res.update(status="accepted", reason=a.reason, max_change=a.max_change)
+            acc_rows.append((res, a))
         out_rows.append(res)
         head = f"{o['sym'] + ' ' + o['group']:12} {o['subset']:24}"
         for i, label in enumerate(("original", "confirm", "pooled")):
@@ -375,8 +464,9 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
                     f" {r['z']:6.1f} {ub:>7} {r['n']:5d}"
                 )
             tail = f"  {'PERSISTS' if res['status'] == 'persists' else res['status']}" if i == 0 else ""
+            tail += " (persists)" if i == 0 and res["status"] == "accepted" else ""
             lines.append(f"{head if i == 0 else '':37} {label:9}{cells}{tail}")
-    persist = [r for r in out_rows if r["status"] != "disappeared"]
+    persist = [r for r in out_rows if r["status"] not in ("disappeared", "accepted")]
     data.update(
         confirm_of=orig_name,
         basis=basis,
@@ -384,11 +474,16 @@ def _evaluate_confirm(camp: Campaign, data: dict, rule: str, pooled: bool) -> Ga
         rows=persist,
         checked=out_rows,
         case_ids=_union(persist),
+        accepted=[
+            {k: r[k] for k in ("sym", "group", "dim", "value", "subset", "reason", "max_change")} for r, _ in acc_rows
+        ],
     )
     n_p = sum(r["status"] == "persists" for r in out_rows)
     n_u = len(persist) - n_p
-    n_d = len(out_rows) - len(persist)
+    n_d = sum(r["status"] == "disappeared" for r in out_rows)
     lines += ["", f"{n_p} hint(s) persist, {n_u} unresolved (too few cases), {n_d} disappeared with more data ({rule})"]
+    if acc_rows:
+        lines += [f"{len(acc_rows)} persisting row(s) accepted ({accept_file()}):", *_accept_lines(acc_rows)]
     return GateResult("\n".join(lines) + "\n", data, 1 if persist else 0)
 
 
@@ -399,14 +494,20 @@ def gate(
     min_cases: int = 5,
     pooled: bool = False,
     margin: float = 0.02,
+    accept: Path | None = None,
 ) -> int:
     """Print (and write to results/<campaign>/gate.txt and gate.json) the gate of each campaign. Exit code 1 if any
-    campaign has a regression hint (a confirm campaign: a hint that persists or is unresolved), 2 if a campaign
-    cannot be read, else 0."""
+    campaign has a regression hint that is not accepted (a confirm campaign: a hint that persists or is unresolved),
+    2 if a campaign or the acceptance file (`accept`, default results/gate-ok/accept.toml) cannot be read, else 0."""
+    try:
+        acc = load_acceptances(accept)
+    except (ValueError, tomllib.TOMLDecodeError) as e:
+        print(f"gate: {e}")
+        return 2
     code = 0
     for name in campaigns:
         try:
-            res = evaluate(name, threshold, z, min_cases, pooled, margin)
+            res = evaluate(name, threshold, z, min_cases, pooled, margin, acc)
         except FileNotFoundError as e:
             print(f"{name}: no campaign database ({e})")
             code = max(code, 2)

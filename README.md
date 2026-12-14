@@ -252,9 +252,24 @@ selection bias); `--pooled` lets the pooled data decide. Exit code 1 if a row pe
 
 In the chain, on a gate hint the stage's flagged campaigns each get a confirm campaign
 `stg-<stage>-<compiler>-1-confirm-<step>` (same baseline / candidate), run to completion and gated; the chain
-stops if a hint persists there (or is unresolved), else it logs "hints disappeared with more data" and continues. A hint that
-was investigated and is accepted: `touch results/gate-ok/<stage>-<step>`. A bare `extends` name is looked up
-next to the plan file, then in `configs/`.
+stops if a hint persists there (or is unresolved), else it logs "hints disappeared with more data" and continues.
+
+**Accepted rows.** A hint row that was investigated and found harmless (say, a code-layout effect) goes into
+`results/gate-ok/accept.toml` (or `pgmbench gate --accept FILE`), one entry per row:
+
+```toml
+[[accept]]
+campaign = "stg-sym-2r-clangcl-*"            # glob; a confirm campaign matches by its original's name
+row = "sym sc topology=heavily meshed"       # "<sym> <group> <subset>", as the gate prints it
+max_change = 0.03                            # only while raw and corrected change stay at or below 3% (default)
+reason = "code layout: sym sc path instruction-identical, +0.1% with 64-byte alignment"
+```
+
+Such a row is still shown ("accepted regression hint", reason listed below the table), but it does not count as
+a hint and gets no confirm round, so a known artefact no longer stops every later step; a row that gets worse
+than `max_change`, and every other row, still does. To skip a whole step's gate instead:
+`touch results/gate-ok/<stage>-<step>`. A bare `extends` name is looked up next to the plan file, then in
+`configs/`.
 
 ### Other toolchains and commits (variants)
 
