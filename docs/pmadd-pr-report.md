@@ -109,6 +109,23 @@ MSVC −3.2%, GCC **+2.3%**, clang +0.8%, clang-cl −0.4% — worse than the fi
 Final form on MSVC (`7ae0d19`, microbenchmark as above): asym SE iterative linear −9.9%, sym −5.9%, asym SE
 Newton-Raphson −8.8%, asym PF linear −7.0%, asym SC −9.4%, Newton-Raphson PF −1.6 / +0.9%.
 
+## On top of the tensor branch
+
+Combined branch (`pgm/experiment/tensor-plus-pmadd`, `02565a2`: tensor branch + this fix + custom-tensor dispatch)
+vs the tensor branch, same 59-case plan:
+
+| | MSVC | GCC | clang | clang-cl |
+|---|---|---|---|---|
+| asym | −1.7% (±3.4) | −0.5% (±3.9) | −1.5% (±4.3) | −3.1% (±3.9) |
+| sym | −1.8% (±3.1) | +1.6% (±4.2) | +0.2% (±4.9) | −2.2% (±4.0) |
+| asym SE Newton-Raphson | −7.3% (±2.6) | −8.4% (±1.9) | −6.7% (±1.6) | −9.1% (±2.2) |
+| asym SE iterative linear | −7.4% (±2.3) | −0.6% (±4.0) | −0.8% (±1.8) | −1.7% (±6.7) |
+| sym SE iterative linear | −3.9% (±3.6) | +1.7% (±1.0) | −3.2% (±3.3) | −3.6% (±3.9) |
+| sym SE Newton-Raphson | −3.8% (±1.6) | −0.2% (±2.5) | −1.9% (±4.0) | +0.9% (±7.9) |
+
+Asym PF / SC are about unchanged: the tensor branch already made the 3×3 path custom. GCC baseline is an older
+build (sym PF, unchanged code, reads +2..+3%: build drift / noise).
+
 ## Open
 
 - **GCC sym SE iterative linear +1.5%** (2×2 complex blocks). Confirm run (12 cases: radial / lightly meshed,

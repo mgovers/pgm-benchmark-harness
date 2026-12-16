@@ -70,3 +70,8 @@ a2d = { ref = "5b479931d277fb9be15682b424733998fd3c401e" }
 a2d-gcc = { ref = "5b479931d277fb9be15682b424733998fd3c401e", toolchain = "wsl-gcc" }
 a2d-clang = { ref = "5b479931d277fb9be15682b424733998fd3c401e", toolchain = "wsl-clang" }
 a2d-clangcl = { ref = "5b479931d277fb9be15682b424733998fd3c401e", toolchain = "clang-cl" }
+# tensor branch + final pmadd + custom-tensor dispatch
+comb = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45" }
+comb-gcc = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "wsl-gcc" }
+comb-clang = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "wsl-clang" }
+comb-clangcl = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "clang-cl" }
