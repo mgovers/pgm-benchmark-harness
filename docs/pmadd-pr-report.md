@@ -4,8 +4,10 @@ SPDX-License-Identifier: MPL-2.0 -->
 
 # Sparse LU solver: block products without Eigen's generic `pmadd`
 
-> **Status (2026-12-16): not ready.** Clearly faster on MSVC, neutral on clang / clang-cl, but **12–23% slower on
-> GCC** for complex block solves (two variants tried). Needs a form that GCC optimises as well as Eigen's own product.
+> **Status (2026-12-16): candidate.** Faster on MSVC (asym −4%, sym −1.4%; block-heavy cases −5 to −11%), faster
+> on all four compilers for asym SE Newton-Raphson (−7 to −11%), and otherwise neutral on GCC, clang and clang-cl
+> within the noise of short campaigns. To confirm: GCC sym SE iterative linear (+3.4%) and clang sym SE iterative
+> linear (+2.1%).
 
 ## Problem
 
@@ -19,16 +21,24 @@ On main, the MSVC `power_grid_model_c.dll` has 134 calls to `pmadd<Packet1cd>`, 
 
 ## Change
 
-`sparse_lu_solver.hpp` only (+21/−4): `subtract_dot(result, lhs, rhs)` computes `result -= dot(lhs, rhs)`; for
-blocks it sums per column with Eigen's force-inlined packet multiply and add, in the same order as the lazy
-product. Used in the Schur-complement update, forward / backward substitution and the residual. No
-platform-specific code; Eigen is not patched.
+`sparse_lu_solver.hpp` only: `subtract_dot(result, lhs, rhs)` computes `result -= dot(lhs, rhs)` and is used in the
+Schur-complement update, forward / backward substitution and the residual. No platform-specific code; Eigen is not
+patched.
 
-MSVC disassembly (PDB, `dumpbin /disasm`): `pmadd` calls 134 → 80, none left in `SparseLUSolver`.
-`solve_once<ILSEGainBlock>` (asym) 443 → 132 instructions, `prefactorize` 489 → 210.
+- **Real blocks:** summed per column with Eigen's (force-inlined) packet operations, same order as the lazy product.
+- **Complex blocks:** each coefficient summed in plain `double` real and imaginary parts.
 
-MSVC math-solver unit tests: 52/52 test cases, 2511 assertions pass. Results are expected bit-identical for complex
-blocks (same operation order); real-valued blocks may differ at ulp level.
+The complex blocks need their own form because of GCC. The column form (first version) was 12–23% *slower* on GCC:
+each `rhs(k, col)` is copied into Eigen's scalar wrapper, which GCC stores as two 8-byte halves and Eigen reloads as
+one 16-byte load. Store-to-load forwarding fails, so every multiply-add waits on memory. Plain `double` sums avoid
+the round trip on every compiler.
+
+MSVC disassembly of the first version (PDB, `dumpbin /disasm`): `pmadd` calls 134 → 80, none left in
+`SparseLUSolver`; `solve_once<ILSEGainBlock>` (asym) 443 → 132 instructions, `prefactorize` 489 → 210. The complex
+form uses no Eigen packet code at all.
+
+Tests (GCC 14, Release): math-solver unit tests 2511/2511, other unit and validation tests pass. Results differ from
+main at ulp level (different summation for complex blocks).
 
 ## Results
 
@@ -41,61 +51,63 @@ per process; pinned core, high priority.
 
 | case | main (ms) | fix (ms) | change | per process pair |
 |---|---|---|---|---|
-| asym SE iterative linear | 3.86 | 3.34 | −13.4% | −6.6 … −17.4 |
-| sym SE iterative linear | 0.96 | 0.86 | −10.5% | −3.7 … −16.6 |
-| asym SE Newton-Raphson | 19.68 | 18.01 | −8.5% | −4.3 … −11.3 |
-| asym PF linear | 0.77 | 0.70 | −9.2% | −2.2 … −11.8 |
-| asym SC | 0.64 | 0.57 | −10.1% | −7.4 … −11.8 |
-| asym PF Newton-Raphson | 4.40 | 4.44 | +0.9% | −6.5 … +4.9 |
-| sym PF Newton-Raphson | 0.69 | 0.70 | +1.1% | −1.0 … +4.7 |
+| asym SE iterative linear | 3.95 | 3.52 | −10.8% | −7.5 … −13.3 |
+| sym SE iterative linear | 0.98 | 0.92 | −6.2% | +0.1 … −8.4 |
+| asym SE Newton-Raphson | 19.71 | 18.48 | −6.2% | −1.4 … −11.6 |
+| asym PF linear | 0.78 | 0.73 | −6.1% | +3.0 … −8.7 |
+| asym SC | 0.65 | 0.59 | −9.4% | −2.2 … −14.8 |
+| asym PF Newton-Raphson | 4.55 | 4.49 | −1.2% | +5.5 … −3.0 |
+| sym PF Newton-Raphson | 0.72 | 0.70 | −2.2% | +0.9 … −6.5 |
 
-Sym SE Newton-Raphson and sym SC, 12 process pairs: −0.3% and +0.6%.
+The first (column-form) version gained 2–4 points more on MSVC complex blocks (e.g. asym SE iterative linear
+−13.4%); the plain-`double` form gives up that part to be neutral on GCC.
 
 ### Harness campaigns (all compilers)
 
 59 cases: pf / se / sc, sym and asym, radial and lightly meshed, n1000 and n10000, single and batch 10; 3 passes
 (paired, interleaved reps, random order), internal A/A control (byte-identical copy of the main build). Mean change
-per case (± SD across cases), A/A-corrected; GCC against a same-day rebuild of main.
+per case (± SD across cases), A/A-corrected; GCC against a same-day rebuild of main. These short campaigns have a
+noise level of ±2–5% per method (see sym PF / SC, whose code is unchanged: they use scalar LU entries).
 
 | | MSVC | GCC | clang | clang-cl |
 |---|---|---|---|---|
-| asym | −5.7% (±3.5) | **+15…+20%** | −0.4% (±6.1) | −1.5% (±3.8) |
-| sym | −2.8% (±3.3) | +2…+5% | −0.8% (±5.0) | −0.7% (±2.5) |
+| asym | −3.8% (±4.8) | +1.8% (±4.4) | −1.2% (±6.5) | −3.0% (±3.9) |
+| sym | −1.4% (±3.0) | +0.8% (±5.0) | −1.6% (±5.1) | −0.0% (±4.9) |
+| *first version, asym* | *−5.7% (±3.5)* | ***+15…+20%*** | *−0.4% (±6.1)* | *−1.5% (±3.8)* |
 
 Per method:
 
 | sym | calc | method | MSVC | GCC | clang | clang-cl |
 |---|---|---|---|---|---|---|
-| asym | pf | iterative current | −4.9% (±2.7) | +20.8% (±0.8) | +0.5% (±7.4) | −2.2% (±3.5) |
-| asym | pf | linear | −5.1% (±2.9) | +18.0% (±7.2) | −0.4% (±5.1) | −0.3% (±2.5) |
-| asym | pf | linear current | −6.3% (±2.6) | +12.4% (±3.6) | −1.9% (±5.7) | −0.0% (±3.6) |
-| asym | pf | Newton-Raphson | −0.8% (±2.4) | −2.3% (±3.9) | −2.4% (±3.3) | −0.5% (±0.5) |
-| asym | sc | IEC 60909 | −5.3% (±3.9) | +20.4% (±9.8) | +3.7% (±7.2) | −0.9% (±3.7) |
-| asym | se | iterative linear | −11.1% (±1.7) | +21.6% (±4.3) | −1.4% (±9.7) | −2.7% (±0.9) |
-| asym | se | Newton-Raphson | −6.9% (±3.0) | −9.0% (±4.0) | −6.5% (±0.9) | −9.7% (±2.6) |
-| sym | pf | iterative current | −5.0% (±3.9) | −0.5% (±2.4) | −3.1% (±2.2) | −1.4% (±2.3) |
-| sym | pf | linear | −2.5% (±2.7) | +1.6% (±4.9) | −2.9% (±4.0) | −0.8% (±2.8) |
-| sym | pf | linear current | −2.8% (±3.0) | −1.7% (±3.8) | −3.6% (±6.2) | −1.2% (±3.3) |
-| sym | pf | Newton-Raphson | −2.8% (±1.5) | −2.3% (±2.8) | +2.5% (±3.3) | +0.2% (±1.9) |
-| sym | sc | IEC 60909 | −1.0% (±2.9) | +2.5% (±4.1) | +3.0% (±4.5) | −0.5% (±1.9) |
-| sym | se | iterative linear | −6.7% (±1.9) | **+18.4% (±1.3)** | −1.8% (±4.8) | −1.6% (±3.8) |
-| sym | se | Newton-Raphson | +2.3% (±0.7) | −0.1% (±3.4) | +2.0% (±7.9) | +1.0% (±0.4) |
+| asym | pf | iterative current | +5.6% (±5.1) | +1.9% (±3.6) | −3.5% (±6.6) | −0.9% (±0.0) |
+| asym | pf | linear | −3.9% (±1.8) | +0.3% (±2.4) | −0.9% (±4.0) | −3.3% (±3.8) |
+| asym | pf | linear current | −5.5% (±4.1) | +2.9% (±2.9) | +1.1% (±8.6) | −4.6% (±2.4) |
+| asym | pf | Newton-Raphson | +0.4% (±0.2) | +5.1% (±4.8) | +1.2% (±0.8) | −1.0% (±3.5) |
+| asym | sc | IEC 60909 | −4.4% (±4.3) | +3.8% (±2.8) | +0.8% (±4.2) | −1.9% (±3.0) |
+| asym | se | iterative linear | −5.9% (±4.9) | +3.5% (±3.7) | −8.4% (±15.1) | +1.8% (±0.8) |
+| asym | se | Newton-Raphson | −8.8% (±4.3) | −8.7% (±1.5) | −6.7% (±3.5) | −10.6% (±2.0) |
+| sym | pf | iterative current | −1.1% (±3.9) | −1.2% (±2.6) | −0.9% (±6.2) | −5.2% (±4.6) |
+| sym | pf | linear | −2.4% (±1.3) | +2.8% (±7.8) | −4.9% (±3.0) | +0.4% (±2.5) |
+| sym | pf | linear current | −0.8% (±3.0) | +1.7% (±5.3) | −4.0% (±4.7) | −2.5% (±3.3) |
+| sym | pf | Newton-Raphson | −2.1% (±1.9) | +0.8% (±3.2) | +1.1% (±3.6) | +2.0% (±3.5) |
+| sym | sc | IEC 60909 | +0.5% (±2.4) | +0.5% (±6.2) | −0.3% (±7.1) | +3.3% (±4.5) |
+| sym | se | iterative linear | −4.8% (±2.6) | +3.4% (±1.1) | +2.1% (±0.7) | −0.2% (±2.8) |
+| sym | se | Newton-Raphson | −0.3% (±6.7) | −5.0% (±1.3) | −3.5% (±4.3) | +6.6% (±8.9) |
 
-Sym PF / SC use scalar (not block) LU entries, so their code is unchanged: their spread (±2–5%) is the noise level
-of these short campaigns.
+Asym PF Newton-Raphson and SE Newton-Raphson use real-valued blocks, whose code is the same as in the first version
+(first version, GCC: −2.3% and −9.0%).
 
-### GCC: second variant
-
-Subtracting each term directly (`result.col(c) -= lhs.col(k) * rhs(k, c)`, no per-column temporary) changes
-nothing on GCC (asym +14…+23%, sym SE iterative linear +19.2%), and on MSVC loses the Newton-Raphson gains (asym NR
-SE −0.8%, asym NR PF +2.9%). Not pursued.
+GCC 14 / clang 18 (cloud VM, real solver, 1500-node meshed grid, ±3%): GCC sym SE iterative linear −6.5%, asym PF
+linear +0.4%, asym SE iterative linear +0.6%; clang within ±3% except asym SE Newton-Raphson −14%.
 
 ## Open
 
-- **GCC**: find why the column-wise form is 12–23% slower than Eigen's lazy product (codegen of the 6×6 / 2×2
-  complex blocks; earlier on this project GCC lost SLP vectorisation and hit store-to-load forwarding stalls in
-  similar code), and a form that is good on GCC and MSVC alike, without compiler-specific code.
-- Python tests and the other compilers' C++ tests not run.
+- **GCC sym SE iterative linear +3.4% (±1.1)** and **clang sym SE iterative linear +2.1% (±0.7)** (2×2 complex
+  blocks): small, but sym matters most; the microbenchmark on GCC 14 shows −6.5%. Needs a longer confirm run.
+- Python tests and the C++ tests of the other compilers not run with this version.
+- Interaction with `pgm/feature/custom-3ph-tensor`: there the 3×3 tensors are custom arrays (no `.col()`), so
+  `subtract_dot` needs a one-line dispatch to the branch's own `dot` for them; only the ILSE blocks remain affected.
 
-Measured with [pgmbench](https://github.com/mgovers/pgm-benchmark-harness) (campaigns `pmadd-msvc-1`,
-`pmadd-gcc-vs-b2-pmadd-gcc`, `pmadd-clang-1`, `pmadd-clangcl-1`); MSVC 19.52, GCC 16.2, clang 23.1, clang-cl 22.
+Measured with [pgmbench](https://github.com/mgovers/pgm-benchmark-harness) (campaigns `pmadd3-msvc-1`,
+`pmadd3-gcc-1`, `pmadd3-clang-1`, `pmadd3-clangcl-1`; first version `pmadd-*`); MSVC 19.52, GCC 16.2, clang 23.1,
+clang-cl 22.

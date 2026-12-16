@@ -59,3 +59,8 @@ pmadd-clangcl = { ref = "13b63dccb9067e273eeb5dbd9aee9a8c4583987d", toolchain = 
 pmadd2 = { ref = "01ae31d2c23053845d62d6c2bb06ae01127d3b07" }
 pmadd2-gcc = { ref = "01ae31d2c23053845d62d6c2bb06ae01127d3b07", toolchain = "wsl-gcc" }
 main-gcc-b2 = { ref = "74c21acd2d10b20ec39da693f706fc6a7cb07cb4", toolchain = "wsl-gcc" }  # fresh build of main-gcc: build-drift control
+# pmadd, GCC-friendly form (complex blocks summed in doubles; cloud session)
+pmadd3 = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243" }
+pmadd3-gcc = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243", toolchain = "wsl-gcc" }
+pmadd3-clang = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243", toolchain = "wsl-clang" }
+pmadd3-clangcl = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243", toolchain = "clang-cl" }
