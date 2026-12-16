@@ -416,6 +416,7 @@ def describe_slot(meta: dict, slot: str) -> list[Field]:
         else ("C++ runtime lib path", b.get("ld_library_path"), ""),
         ("build type / generator", " / ".join(x for x in (get("build_type"), get("generator")) if x) or None, dsrc),
         ("C++ flags (library TU)", get("cxx_flags"), dsrc),
+        ("CXXFLAGS", b.get("cxxflags") or "(not set by the harness)", ""),
         ("LDFLAGS", "(not set by the harness)" if is_windows else b.get("ldflags"), ""),
         ("CMake / Ninja / scikit-build-core", ", ".join(tools) or None, dsrc),
         ("wheel", b.get("wheel"), ""),

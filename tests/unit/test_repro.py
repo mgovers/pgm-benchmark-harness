@@ -386,6 +386,7 @@ def test_describe_slot_recorded_windows() -> None:
         "cmake 4.1, ninja 1.13"
     )
     assert f["LDFLAGS"][0] == "(not set by the harness)" and f["PGM version"][0] == "1.13.0"
+    assert f["CXXFLAGS"][0] == "(not set by the harness)"
     assert f["Python"] == ("3.13.9", "") and f["numpy"] == ("2.5.5", "pinned at build time")
     assert f["build platform"][0] == "windows"
 

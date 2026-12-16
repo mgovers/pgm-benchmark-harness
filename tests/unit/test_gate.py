@@ -222,26 +222,28 @@ def test_copy_rotation_widens_row_se(tree, capsys: pytest.CaptureFixture[str]) -
     main share their copies); without rotation nothing is added."""
     make_campaign("rot", trials=3, control=True, plan_kw={"copies": 3}, env_offsets=ENV_OFFSETS)
     camp = load_campaign("rot")
-    extra = G.copy_vars([camp])
-    assert extra["aa"] == 0.0 and extra["raw"] == pytest.approx((0.02**2 + 0.01**2) / 3, rel=0.3)
-    assert extra["d"] == pytest.approx(extra["raw"], rel=0.3)
+    extra = G.copy_vars([camp])  # per case SD of the common offset, per cost tier
+    assert (extra["aa"] == 0.0).all()
+    assert (extra["raw"] ** 2).median() == pytest.approx((0.02**2 + 0.01**2) / 3, rel=0.5)
+    assert (extra["d"] ** 2).median() == pytest.approx((extra["raw"] ** 2).median(), rel=0.3)
     t = G.gate_table("rot")
     t0 = G.rows_table(G.case_values([camp]))
     m = t.merge(t0, on=["sym", "group", "dim", "value"], suffixes=("", "_0"))
     assert len(m) == len(t)
-    assert (m["raw_se"] ** 2).tolist() == pytest.approx((m["raw_se_0"] ** 2 + extra["raw"]).tolist())
-    assert (m["se"] ** 2).tolist() == pytest.approx((m["se_0"] ** 2 + extra["d"]).tolist())
+    for key, col in (("raw", "raw_se"), ("d", "se")):
+        add = [G._common_var(extra[key], ids) for ids in m["case_ids"]]
+        assert (m[col] ** 2).tolist() == pytest.approx((m[f"{col}_0"] ** 2 + add).tolist())
     assert m["aa_se"].tolist() == pytest.approx(m["aa_se_0"].tolist())
     G.gate(["rot"])
     assert "copy rotation: each SE includes" in capsys.readouterr().out
     data = json.loads((paths.RESULTS / "rot" / "gate.json").read_text(encoding="utf-8"))
-    assert data["copy_se"]["raw"] == pytest.approx(math.sqrt(extra["raw"]))
+    assert data["copy_se"]["raw"] == pytest.approx(extra["raw"].max())
     make_campaign("rot2", trials=3, plan_kw={"copies": 3}, env_offsets=ENV_OFFSETS)  # no control: corrected = raw
     e2 = G.copy_vars([load_campaign("rot2")])
-    assert e2["d"] == e2["raw"] > 0 and e2["aa"] == 0.0
+    assert e2["d"].equals(e2["raw"]) and (e2["raw"] > 0).all() and (e2["aa"] == 0.0).all()
     make_campaign("plain", trials=3, control=True)
-    assert G.copy_vars([load_campaign("plain")]) == {"raw": 0.0, "aa": 0.0, "d": 0.0}
-    assert G._copy_note({"raw": 0.0, "aa": 0.0, "d": 0.0}) == []
+    assert all(v.empty for v in G.copy_vars([load_campaign("plain")]).values())
+    assert G._copy_note({k: pd.Series(dtype=float) for k in ("raw", "aa", "d")}) == []
     # a different number of copies measures differently: not pooled
     assert G.poolable(camp.meta, camp.meta) is None
     other = {**camp.meta, "plan": {**camp.meta["plan"], "plan": {**camp.meta["plan"]["plan"], "copies": 2}}}

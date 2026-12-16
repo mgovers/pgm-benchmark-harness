@@ -112,12 +112,19 @@ def test_load_variants_defaults_and_toml(configs: Path) -> None:
         "branch": {"ref": "HEAD", "toolchain": "msvc"},
     }
     (configs / "variants.toml").write_text(
-        '[variants]\nx = { ref = "abc", toolchain = "wsl-gcc", cc = "/cc", cxx = "/cxx", runtime_lib = "" }\n'
+        '[variants]\nx = { ref = "abc", toolchain = "wsl-gcc", cc = "/cc", cxx = "/cxx", runtime_lib = "", cxxflags = "-O3" }\n'
         'y = { ref = "def" }\n',
         encoding="utf-8",
     )
     v = B.load_variants()
-    assert v["x"] == {"ref": "abc", "toolchain": "wsl-gcc", "cc": "/cc", "cxx": "/cxx", "runtime_lib": ""}
+    assert v["x"] == {
+        "ref": "abc",
+        "toolchain": "wsl-gcc",
+        "cc": "/cc",
+        "cxx": "/cxx",
+        "runtime_lib": "",
+        "cxxflags": "-O3",
+    }
     assert v["y"] == {"ref": "def", "toolchain": "msvc"}
     (configs / "variants.toml").write_text('[variants]\nz = { ref = "a", toolchain = "icc" }\n', encoding="utf-8")
     with pytest.raises(ValueError, match="unknown toolchain"):
@@ -299,6 +306,7 @@ def test_build_windows_msvc(repo: Path, run: Run, configs: Path, tree, capsys: p
     assert json.loads(paths.build_info_path("v1").read_text())["sha"] == info["sha"]
     bat = (paths.BUILDS / "v1" / "build.bat").read_text()
     assert 'set "CC="' in bat and "uv build --wheel" in bat
+    assert "CXXFLAGS" not in bat and "cxxflags" not in info  # no cxxflags: CXXFLAGS untouched, nothing recorded
     assert (paths.BUILDS / "v1" / "src" / "pyproject.toml").exists()
     # up to date: skipped without building
     n = len(run.calls)
@@ -324,6 +332,11 @@ def test_build_windows_clang_cl(repo: Path, run: Run, configs: Path, tree) -> No
     info = B.build_variant("cc", "main", repo, toolchain="clang-cl")
     assert info["compiler"] == "clang version 21.1" and info["msvc"] == "unknown"
     assert str(clang) in (paths.BUILDS / "cc" / "build.bat").read_text()
+    # cxxflags: set for CMake's configure, recorded, and part of the up-to-date check (rebuilt)
+    n = len(run.calls)
+    info = B.build_variant("cc", "main", repo, toolchain="clang-cl", cxxflags="/clang:-falign-functions=64")
+    assert len(run.calls) > n and info["cxxflags"] == "/clang:-falign-functions=64"
+    assert 'set "CXXFLAGS=/clang:-falign-functions=64"' in (paths.BUILDS / "cc" / "build.bat").read_text()
 
 
 def test_build_windows_failures(repo: Path, run: Run, configs: Path, tree) -> None:
@@ -381,7 +394,10 @@ def test_build_wsl(repo: Path, run: Run, configs: Path, tree, monkeypatch: pytes
     assert len(scripts) == 2 and scripts[1].startswith("test -x")
     # different ldflags: rebuilt
     B.build_variant("g", "main", repo, toolchain="wsl-gcc", ldflags="-static", runtime_lib="")
-    assert "-static" in scripts[-1]
+    assert "-static" in scripts[-1] and "CXXFLAGS" not in scripts[-1]
+    # cxxflags: exported for CMake's configure and recorded; a different value rebuilds
+    info = B.build_variant("g", "main", repo, toolchain="wsl-gcc", ldflags="-static", cxxflags="-falign-functions=64")
+    assert 'export CXXFLAGS="-falign-functions=64"\n' in scripts[-1] and info["cxxflags"] == "-falign-functions=64"
     state["rc"], state["log"] = 3, "MISSING TOOL: uv\n"
     with pytest.raises(RuntimeError, match="MISSING TOOL: uv"):
         B.build_variant("g", "main", repo, toolchain="wsl-gcc", force=True)
@@ -561,6 +577,10 @@ def test_build_native(
     envs.clear()
     B.build_variant("n", "main", repo, toolchain="gcc", force=True)
     assert "LD_LIBRARY_PATH" not in envs[0] or envs[0]["LD_LIBRARY_PATH"] == os.environ.get("LD_LIBRARY_PATH")
+    assert envs[0].get("CXXFLAGS") == os.environ.get("CXXFLAGS")  # not set by the harness
+    envs.clear()
+    assert B.build_variant("n", "main", repo, toolchain="gcc", cxxflags="-falign-functions=64")["cxxflags"]
+    assert envs[0]["CXXFLAGS"] == "-falign-functions=64"
     state["rc"] = 2
     with pytest.raises(RuntimeError, match=r"\[n\] build failed"):
         B.build_variant("n", "main", repo, toolchain="gcc", force=True)

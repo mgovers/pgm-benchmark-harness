@@ -35,6 +35,17 @@ main-clang = { ref = "main", toolchain = "wsl-clang" }
 branch-clang = { ref = "HEAD", toolchain = "wsl-clang" }
 main-sysgcc = { ref = "main", toolchain = "wsl-gcc", cc = "/usr/bin/gcc", cxx = "/usr/bin/g++", runtime_lib = "" }  # control: Ubuntu gcc 15, dynamic C++ runtime
 main-clang-b = { ref = "main", toolchain = "wsl-clang" }  # second, independent build of main-clang: WSL A/A control
+# Aligned builds: every function starts at a 64-byte boundary, so code-layout (function offset mod 64) effects
+# cannot fake a difference between instruction-identical code. For confirm rounds that adjudicate hints only;
+# headline numbers stay on the normal builds. cxxflags = CXXFLAGS of CMake's configure. Commits pinned to those
+# of main-* / branch-* (74c21acd2 = main, a4aaa165e = branch). MSVC has no working switch under /GL + /LTCG; clang-cl
+# needs /clang: (it ignores a bare -falign-functions).
+main-al-gcc = { ref = "74c21acd2d10b20ec39da693f706fc6a7cb07cb4", toolchain = "wsl-gcc", cxxflags = "-falign-functions=64" }
+branch-al-gcc = { ref = "a4aaa165ec4d58bc6b6744d864b23741af9f677a", toolchain = "wsl-gcc", cxxflags = "-falign-functions=64" }
+main-al-clang = { ref = "74c21acd2d10b20ec39da693f706fc6a7cb07cb4", toolchain = "wsl-clang", cxxflags = "-falign-functions=64" }
+branch-al-clang = { ref = "a4aaa165ec4d58bc6b6744d864b23741af9f677a", toolchain = "wsl-clang", cxxflags = "-falign-functions=64" }
+main-al-clangcl = { ref = "74c21acd2d10b20ec39da693f706fc6a7cb07cb4", toolchain = "clang-cl", cxxflags = "/clang:-falign-functions=64" }
+branch-al-clangcl = { ref = "a4aaa165ec4d58bc6b6744d864b23741af9f677a", toolchain = "clang-cl", cxxflags = "/clang:-falign-functions=64" }
 # native Linux / macOS hosts (main / branch above already use the host default)
 main-native-gcc = { ref = "main", toolchain = "gcc" }
 branch-native-gcc = { ref = "HEAD", toolchain = "gcc" }

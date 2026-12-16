@@ -100,14 +100,15 @@ def _variants_toml() -> dict:
 
 
 def load_variants() -> dict[str, dict]:
-    """name -> {"ref", "toolchain"[, "cc", "cxx"]} from configs/variants.toml (default toolchain: the host's)."""
+    """name -> {"ref", "toolchain"[, "cc", "cxx", "cxxflags", "ldflags", "runtime_lib"]} from
+    configs/variants.toml (default toolchain: the host's)."""
     raw = _variants_toml().get("variants", {})
     out = {name: {"ref": ref, "toolchain": DEFAULT_TOOLCHAIN} for name, ref in paths.DEFAULT_VARIANTS.items()}
     for name, v in raw.items():
         out[name] = {
             "ref": v["ref"],
             "toolchain": v.get("toolchain", DEFAULT_TOOLCHAIN),
-            **{k: v[k] for k in ("cc", "cxx", "ldflags", "runtime_lib") if k in v},
+            **{k: v[k] for k in ("cc", "cxx", "cxxflags", "ldflags", "runtime_lib") if k in v},
         }
     for name, v in out.items():
         _check_variant(name, v["toolchain"])
@@ -232,7 +233,7 @@ def _numpy_pin() -> str | None:
     ).stdout.strip()
 
 
-def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dict:
+def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path, cxxflags: str = "") -> dict:
     work = paths.BUILDS / name
     src = work / "src"
     dist = work / "dist"
@@ -249,6 +250,8 @@ def _build_windows(name: str, toolchain: str, src_info: dict, repo: Path) -> dic
     if toolchain == "clang-cl":
         cc = _clang_cl()
         compiler_lines = f'set "CC={cc}"\r\nset "CXX={cc}"\r\n"{cc}" --version\r\n'
+    if cxxflags:  # picked up by CMake's (always fresh) configure as the initial CMAKE_CXX_FLAGS
+        compiler_lines += f'set "CXXFLAGS={cxxflags}"\r\n'
     bat = work / "build.bat"
     bat.write_text(
         "@echo off\r\n"
@@ -322,7 +325,15 @@ def _native_compilers(toolchain: str, cc: str | None, cxx: str | None) -> tuple[
 
 
 def _build_native(
-    name: str, toolchain: str, src_info: dict, repo: Path, cc: str, cxx: str, ldflags: str, runtime_lib: str
+    name: str,
+    toolchain: str,
+    src_info: dict,
+    repo: Path,
+    cc: str,
+    cxx: str,
+    ldflags: str,
+    runtime_lib: str,
+    cxxflags: str = "",
 ) -> dict:
     """Same steps as the WSL build, run directly on this Linux/macOS host (sources and env as on Windows)."""
     work = paths.BUILDS / name
@@ -333,6 +344,8 @@ def _build_native(
     if dist.exists():
         shutil.rmtree(dist)
     run_env = {**os.environ, "CC": cc, "CXX": cxx, "LDFLAGS": ldflags}
+    if cxxflags:
+        run_env["CXXFLAGS"] = cxxflags
     if runtime_lib:  # non-system compiler runtime (cf. WSL_RUNTIME_LIB); the worker gets the same
         run_env["LD_LIBRARY_PATH"] = runtime_lib
     compiler = subprocess.run([cxx, "--version"], check=True, capture_output=True, text=True).stdout.splitlines()[0]
@@ -440,6 +453,7 @@ def _build_wsl(
     cxx: str,
     ldflags: str = WSL_LDFLAGS,
     runtime_lib: str = WSL_RUNTIME_LIB,
+    cxxflags: str = "",
 ) -> dict:
     work = paths.BUILDS / name
     work.mkdir(parents=True, exist_ok=True)
@@ -448,6 +462,7 @@ def _build_wsl(
     subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", "-o", str(tar), src_info["sha"]], check=True)
     pin = _numpy_pin()
     log_path = work / "build.log"
+    cxxflags_line = f'export CXXFLAGS="{cxxflags}"\n' if cxxflags else ""  # unset unless given (as before)
     script = f"""
 for t in "{cc}" "{cxx}" uv; do command -v "$t" >/dev/null || {{ echo "MISSING TOOL: $t"; exit 3; }}; done
 B="$HOME/pgmbench/builds/{name}"; E="$HOME/pgmbench/envs/{name}"
@@ -455,7 +470,7 @@ rm -rf "$B" "$E"; mkdir -p "$B/src"
 tar -xf "{to_wsl_path(tar)}" -C "$B/src"
 export CC="{cc}" CXX="{cxx}"
 export LDFLAGS="{ldflags}"
-export LD_LIBRARY_PATH="{runtime_lib}"  # also for the import check below (same as the worker)
+{cxxflags_line}export LD_LIBRARY_PATH="{runtime_lib}"  # also for the import check below (same as the worker)
 echo "@@compiler=$("{cxx}" --version | head -1)"
 uv build --wheel --python {PYTHON_VERSION} --out-dir "$B/dist" "$B/src"
 echo "@@compile_command=$({repro.WSL_COMPILE_COMMAND.format(name=name)})"
@@ -520,8 +535,12 @@ def build_variant(
     cxx: str | None = None,
     ldflags: str | None = None,
     runtime_lib: str | None = None,
+    cxxflags: str | None = None,
 ) -> dict:
+    """cxxflags: extra C++ compiler flags (CXXFLAGS for CMake's configure), e.g. -falign-functions=64; empty or
+    None sets no CXXFLAGS at all, i.e. exactly the build of before (and the key is recorded only when set)."""
     _check_variant(name, toolchain)
+    cxxflags = cxxflags or ""
     if toolchain not in HOST_TOOLCHAINS:
         raise ValueError(
             f"[{name}] toolchain {toolchain!r} cannot be built on this {paths.HOST} host "
@@ -540,6 +559,7 @@ def build_variant(
             and existing.get("toolchain", "msvc") == toolchain
             and existing.get("cxx") == cxx
             and existing.get("ldflags", WSL_LDFLAGS) == (WSL_LDFLAGS if ldflags is None else ldflags)
+            and existing.get("cxxflags", "") == cxxflags
             and _wsl_env_ok(existing)
         ):
             print(f"[{name}] up to date ({src_info['sha'][:10]}, {toolchain}), skipping (use --force to rebuild)")
@@ -561,12 +581,13 @@ def build_variant(
             cxx,
             WSL_LDFLAGS if ldflags is None else ldflags,
             WSL_RUNTIME_LIB if runtime_lib is None else runtime_lib,
+            cxxflags,
         )
     elif toolchain in NATIVE_TOOLCHAINS:
         assert cc is not None and cxx is not None
-        built = _build_native(name, toolchain, src_info, repo, cc, cxx, ldflags or "", runtime_lib or "")
+        built = _build_native(name, toolchain, src_info, repo, cc, cxx, ldflags or "", runtime_lib or "", cxxflags)
     else:
-        built = _build_windows(name, toolchain, src_info, repo)
+        built = _build_windows(name, toolchain, src_info, repo, cxxflags)
     info = {
         "variant": name,
         **src_info,
@@ -576,6 +597,7 @@ def build_variant(
         "numpy_pin": _numpy_pin(),
         "built_at": t0.isoformat(timespec="seconds"),
         **built,
+        **({"cxxflags": cxxflags} if cxxflags else {}),
     }
     # for reports only (never part of the build key): build tools, build type, compiler id, C++ flags
     info["build_details"] = repro.build_details(paths.BUILDS / name, info["wheel_sha256"])
@@ -598,6 +620,7 @@ def build_all(repo: Path, variants: dict[str, dict], force: bool = False) -> dic
             v.get("cxx"),
             v.get("ldflags"),
             v.get("runtime_lib"),
+            v.get("cxxflags"),
         )
         for name, v in variants.items()
     }

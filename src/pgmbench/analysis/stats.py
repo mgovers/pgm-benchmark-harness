@@ -483,16 +483,23 @@ def copy_offsets(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame]:
     copies, sd_pct = the copy-to-copy SD sigma_c, from the variance of the slot's offsets minus their mean squared
     SE (0 if not above the noise), var = sigma_c^2 in log^2). sigma_c is estimated from k offsets (k - 1 degrees
     of freedom): rough for small k."""
+    parts = _copy_parts(camp, s)
+    if parts is None:
+        return pd.DataFrame(), pd.DataFrame()
+    return _offsets(*parts)
+
+
+def _copy_parts(camp, s: Settings):
+    """copy_offsets' fit: (per (slot, case, copy) mean of y - a - b, trials per (slot, copy), plan) or None."""
     plan = plan_from_raw(camp.meta["plan"]) if camp.meta.get("plan") else None
     src = camp.core if s.metric == "core" else camp.reps
-    empty = pd.DataFrame(), pd.DataFrame()
     if plan is None or plan.copies == 1 or src is None or len(src) == 0:
-        return empty
+        return None
     r = screen_noise(src, s)
     r = r[r["use"]]
     d = r.groupby(["trial_id", "case_id", "pass_idx", "variant"])[s.column].median().reset_index()
     if d.empty:
-        return empty
+        return None
     sched = {k: plan.copy_schedule(*k) for k in set(zip(d["case_id"], d["pass_idx"]))}
     d["copy"] = [sched[(c, p)][v] for c, p, v in zip(d["case_id"], d["pass_idx"], d["variant"])]
     y = np.log(d[s.column].to_numpy(float))
@@ -516,10 +523,13 @@ def copy_offsets(camp, s: Settings) -> tuple[pd.DataFrame, pd.DataFrame]:
     per_case = d.groupby(["variant", "case_id", "copy"])["part"].mean()
     # only cases whose trials of the slot visited every copy (with fewer, the fit leaves no information in them)
     full = per_case.groupby(level=["variant", "case_id"]).transform("size") == plan.copies
-    per_case = per_case[full]
+    return per_case[full], d.groupby(["variant", "copy"]).size(), plan
+
+
+def _offsets(per_case: pd.Series, trials: pd.Series, plan) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """copy_offsets' (offsets, spread) from the per (slot, case, copy) values of the cases to use."""
     if per_case.empty:
-        return empty
-    trials = d.groupby(["variant", "copy"]).size()
+        return pd.DataFrame(), pd.DataFrame()
     pools = plan.slot_pools
     rows = []
     for (slot, copy), g in per_case.groupby(level=["variant", "copy"]):
@@ -564,6 +574,32 @@ def copy_bias_var(camp, s: Settings, pair: tuple[str, str], spread: pd.DataFrame
     var = spread.set_index("slot")["var"]
     total = sum(float(var.get(slot, np.nan)) for slot in pair)
     return total / plan.copies if np.isfinite(total) else 0.0
+
+
+COST_TIERS = (1e-3, 1e-2, 1e-1)  # s: bounds of the cost tiers whose copy offsets are fitted separately
+
+
+def copy_sigma_by_case(camp, s: Settings, pair: tuple[str, str], min_cases: int = 5) -> pd.Series:
+    """Per case: SD (log) of the common copy offset of comparison `pair` (sqrt of copy_bias_var), with sigma_c
+    fitted over the cases of the case's cost tier (median time of the denominator slot, COST_TIERS): the offsets
+    grow with cost (memory-heavy cases), so one sigma_c over all cases understates them on heavy cases. A tier
+    with fewer than `min_cases` cases with offsets uses sigma_c over all cases. Empty without copy rotation."""
+    parts = _copy_parts(camp, s)
+    if parts is None:
+        return pd.Series(dtype=float)
+    per_case, trials, plan = parts
+    r = screen_noise(camp.core if s.metric == "core" else camp.reps, s)
+    cost = r[r["use"] & (r["variant"] == pair[1])].groupby("case_id")[s.column].median()
+    tier = pd.Series(np.searchsorted(COST_TIERS, cost.to_numpy()), index=cost.index)
+    overall = np.sqrt(copy_bias_var(camp, s, pair, _offsets(per_case, trials, plan)[1]))
+    with_offsets = set(per_case.index.get_level_values("case_id"))
+    out = pd.Series(overall, index=tier.index)
+    for _, ids in tier.groupby(tier):
+        ids = [c for c in ids.index if c in with_offsets]
+        if len(ids) >= min_cases:
+            spread = _offsets(per_case[per_case.index.get_level_values("case_id").isin(ids)], trials, plan)[1]
+            out[tier.index[tier == tier[ids[0]]]] = np.sqrt(copy_bias_var(camp, s, pair, spread))
+    return out
 
 
 def order_effects(reps: pd.DataFrame, s: Settings) -> pd.DataFrame:

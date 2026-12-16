@@ -103,7 +103,8 @@ def _comparability(validation: pd.DataFrame, view: pd.DataFrame) -> pd.DataFrame
 
 def _timed(df: pd.DataFrame, wall: tuple[str, str], cycles: tuple[str, str] | None) -> pd.DataFrame:
     is_init = df["batch"] == "init"
-    df["t"] = np.where(is_init, df[wall[0]], df[wall[1]])
+    # float: with only init cases the calc column is all None (object dtype) and so would t be
+    df["t"] = np.where(is_init, df[wall[0]], df[wall[1]]).astype(float)
     if cycles:
         df["cycles"] = np.where(is_init, df[cycles[0]], df[cycles[1]]).astype(float)
     df["started"] = pd.to_datetime(df["started_at"])

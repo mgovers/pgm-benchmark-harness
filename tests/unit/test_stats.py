@@ -316,6 +316,21 @@ def test_copy_offsets_recovers_known_offsets(tree) -> None:
     assert not S.copy_offsets(camp, dataclasses.replace(s, metric="core"))[0].empty
 
 
+def test_copy_sigma_by_case_per_cost_tier(tree) -> None:
+    """Per case the SD of the common copy offset, fitted per cost tier; the same offsets everywhere give about the
+    overall SD in every tier; a tier with too few cases falls back to the overall one; no rotation: empty."""
+    make_campaign("rot", control=True, plan_kw={"copies": 3}, env_offsets=OFFSETS, mismatches=False, errors=False)
+    camp = L.load("rot")
+    s = S.Settings()
+    overall = np.sqrt(S.copy_bias_var(camp, s, ("branch", "main")))
+    sd = S.copy_sigma_by_case(camp, s, ("branch", "main"))
+    assert len(sd) == camp.cases.shape[0] and sd.to_numpy() == pytest.approx([overall] * len(sd), rel=0.3)
+    assert S.copy_sigma_by_case(camp, s, ("branch", "main"), min_cases=10**6).to_numpy() == pytest.approx(overall)
+    assert (S.copy_sigma_by_case(camp, s, ("control", "main")) == 0.0).all()
+    make_campaign("plain", control=True)
+    assert S.copy_sigma_by_case(L.load("plain"), s, ("branch", "main")).empty
+
+
 def test_copy_offsets_without_rotation_or_data(tree) -> None:
     make_campaign("plain", control=True)
     camp = L.load("plain")

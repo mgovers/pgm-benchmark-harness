@@ -156,34 +156,42 @@ def case_values(camps: list[Campaign]) -> pd.DataFrame:
     return c
 
 
-def copy_vars(camps: list[Campaign]) -> dict[str, float]:
-    """Common copy-offset variance (log^2, stats.copy_bias_var) of each per-case value: raw (branch vs main), aa
-    (control vs main) and d (corrected: branch vs control; raw without a control). The largest over `camps` (pooled
-    campaigns run the same plan); all 0 without copy rotation."""
-    out = {"raw": 0.0, "aa": 0.0, "d": 0.0}
+def copy_vars(camps: list[Campaign]) -> dict[str, pd.Series]:
+    """Per case, the SD (log) of the common copy offset (stats.copy_sigma_by_case: per cost tier) of each per-case
+    value: raw (branch vs main), aa (control vs main) and d (corrected: branch vs control; raw without a control).
+    The largest over `camps` (pooled campaigns run the same plan); empty without copy rotation."""
+    out = {"raw": pd.Series(dtype=float), "aa": pd.Series(dtype=float), "d": pd.Series(dtype=float)}
     for camp in camps:
-        spread = stats.copy_offsets(camp, S)[1]
         has_control = "control" in (camp.meta.get("builds") or {})
         pairs = {"raw": ("branch", "main"), "aa": ("control", "main"), "d": ("branch", "control")}
         if not has_control:
             pairs["d"] = pairs["raw"]
         for key, pair in pairs.items():
-            out[key] = max(out[key], stats.copy_bias_var(camp, S, pair, spread))
+            sd = stats.copy_sigma_by_case(camp, S, pair)
+            out[key] = sd if out[key].empty else pd.concat([out[key], sd], axis=1).max(axis=1)
     return out
 
 
-def _stats(g: pd.DataFrame, extra: dict[str, float] | None = None) -> dict:
+def _common_var(sd: pd.Series | None, ids) -> float:
+    """Variance (log^2) of the mean copy offset of the cases `ids`: their tiers' offsets taken as fully correlated
+    (an upper bound), i.e. the square of their mean SD; 0 without copy rotation."""
+    if sd is None or sd.empty:
+        return 0.0
+    return float(sd.reindex(ids).fillna(0.0).mean()) ** 2
+
+
+def _stats(g: pd.DataFrame, extra: dict[str, pd.Series] | None = None) -> dict:
     """(n, mean / se / z) of the corrected (d), raw and A/A values of the cases `g`; `extra`: copy_vars."""
     extra = extra or {}
     row: dict = {"n": len(g)}
-    row["mean"], row["se"], row["z"] = _row(g["d"].to_numpy(), extra.get("d", 0.0))
-    row["raw_mean"], row["raw_se"], row["raw_z"] = _row(g["raw"].to_numpy(), extra.get("raw", 0.0))
+    row["mean"], row["se"], row["z"] = _row(g["d"].to_numpy(), _common_var(extra.get("d"), g.index))
+    row["raw_mean"], row["raw_se"], row["raw_z"] = _row(g["raw"].to_numpy(), _common_var(extra.get("raw"), g.index))
     if "aa" in g:
-        row["aa_mean"], row["aa_se"], row["aa_z"] = _row(g["aa"].to_numpy(), extra.get("aa", 0.0))
+        row["aa_mean"], row["aa_se"], row["aa_z"] = _row(g["aa"].to_numpy(), _common_var(extra.get("aa"), g.index))
     return row
 
 
-def rows_table(c: pd.DataFrame, min_cases: int = 5, extra: dict[str, float] | None = None) -> pd.DataFrame:
+def rows_table(c: pd.DataFrame, min_cases: int = 5, extra: dict[str, pd.Series] | None = None) -> pd.DataFrame:
     """One row per (group, dimension, value) of the per-case values (`case_values`), with the row's case ids.
     `extra`: copy_vars of the campaign(s), added to every row's SE^2."""
     if c.empty:
@@ -347,7 +355,7 @@ def evaluate(
     extra = copy_vars([camp])
     lines += _copy_note(extra)
     t = rows_table(case_values([camp]), min_cases, extra)
-    data.update(rows=[], case_ids=[], drift=0, copy_se={k: math.sqrt(v) for k, v in extra.items()})
+    data.update(rows=[], case_ids=[], drift=0, copy_se={k: float(v.max()) if len(v) else 0.0 for k, v in extra.items()})
     if t.empty:
         lines.append("no usable cases yet")
         return GateResult("\n".join(lines) + "\n", data, 0)
@@ -386,11 +394,15 @@ def evaluate(
     return GateResult("\n".join(lines) + "\n", data, 1 if hints else 0)
 
 
-def _copy_note(extra: dict[str, float]) -> list[str]:
-    if not any(extra.values()):
+def _copy_note(extra: dict[str, pd.Series]) -> list[str]:
+    span = {k: (v.min(), v.max()) for k, v in extra.items() if len(v) and v.max() > 0}
+    if not span:
         return []
-    se = ", ".join(f"{k} ±{100 * math.sqrt(v):.2f}%" for k, v in extra.items() if k != "aa" or v)
-    return [f"copy rotation: each SE includes the common offset of the slots' file-copy means ({se})", ""]
+    se = ", ".join(f"{k} ±{100 * lo:.2f}..{100 * hi:.2f}%" for k, (lo, hi) in span.items())
+    return [
+        f"copy rotation: each SE includes the common offset of the slots' file-copy means, per cost tier ({se})",
+        "",
+    ]
 
 
 def poolable(a: dict, b: dict) -> str | None:
