@@ -6,8 +6,7 @@ SPDX-License-Identifier: MPL-2.0 -->
 
 > **Status (2026-12-16): candidate.** Faster on MSVC (asym −4%, sym −1.4%; block-heavy cases −5 to −11%), faster
 > on all four compilers for asym SE Newton-Raphson (−7 to −11%), and otherwise neutral on GCC, clang and clang-cl
-> within the noise of short campaigns. To confirm: GCC sym SE iterative linear (+3.4%) and clang sym SE iterative
-> linear (+2.1%).
+> within the noise of short campaigns. One small confirmed cost: GCC sym SE iterative linear +1.5%.
 
 ## Problem
 
@@ -102,12 +101,14 @@ linear +0.4%, asym SE iterative linear +0.6%; clang within ±3% except asym SE N
 
 ## Open
 
-- **GCC sym SE iterative linear +3.4% (±1.1)** and **clang sym SE iterative linear +2.1% (±0.7)** (2×2 complex
-  blocks): small, but sym matters most; the microbenchmark on GCC 14 shows −6.5%. Needs a longer confirm run.
+- **GCC sym SE iterative linear +1.5%** (2×2 complex blocks). Confirm run (12 cases: radial / lightly meshed,
+  n1000 / 10000, single / batch 10 / 100; 10 passes): GCC +1.5% (SD 0.9 across cases, SE 0.3; −0.3 … +2.7%),
+  clang +0.4% (SE 0.4, noise). On GCC 14 the cloud run showed −6.5%. Codegen of the 2×2 path on GCC 16 being
+  checked.
 - Python tests and the C++ tests of the other compilers not run with this version.
 - Interaction with `pgm/feature/custom-3ph-tensor`: there the 3×3 tensors are custom arrays (no `.col()`), so
   `subtract_dot` needs a one-line dispatch to the branch's own `dot` for them; only the ILSE blocks remain affected.
 
 Measured with [pgmbench](https://github.com/mgovers/pgm-benchmark-harness) (campaigns `pmadd3-msvc-1`,
-`pmadd3-gcc-1`, `pmadd3-clang-1`, `pmadd3-clangcl-1`; first version `pmadd-*`); MSVC 19.52, GCC 16.2, clang 23.1,
+`pmadd3-gcc-1`, `pmadd3-clang-1`, `pmadd3-clangcl-1`, confirm `pmadd3-ilse-gcc-1`, `pmadd3-ilse-clang-1`; first version `pmadd-*`); MSVC 19.52, GCC 16.2, clang 23.1,
 clang-cl 22.

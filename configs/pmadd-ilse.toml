@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Confirm run for pmadd: sym SE iterative linear (2x2 complex LU blocks) only, many passes; ~15 minutes.
+extends = "pmadd"
+
+[plan]
+name = "pmadd-ilse"
+passes = 10
+
+[dims]
+calc = ["se"]
+symmetric = [true]
+topology = ["radial", "light"]
+n_nodes = [1000, 10000]
+batch = ["single", 10, 100]
+
+[methods]
+se = ["iterative_linear"]
