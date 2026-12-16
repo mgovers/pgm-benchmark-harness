@@ -53,3 +53,9 @@ main-native-clang = { ref = "main", toolchain = "clang" }
 branch-native-clang = { ref = "HEAD", toolchain = "clang" }
 # MSVC pmadd fix (pgm/fix/msvc-eigen-pmadd, on main): block products in the sparse LU solver without Eigen's generic pmadd
 pmadd = { ref = "13b63dccb9067e273eeb5dbd9aee9a8c4583987d" }
+pmadd-gcc = { ref = "13b63dccb9067e273eeb5dbd9aee9a8c4583987d", toolchain = "wsl-gcc" }
+pmadd-clang = { ref = "13b63dccb9067e273eeb5dbd9aee9a8c4583987d", toolchain = "wsl-clang" }
+pmadd-clangcl = { ref = "13b63dccb9067e273eeb5dbd9aee9a8c4583987d", toolchain = "clang-cl" }
+pmadd2 = { ref = "01ae31d2c23053845d62d6c2bb06ae01127d3b07" }
+pmadd2-gcc = { ref = "01ae31d2c23053845d62d6c2bb06ae01127d3b07", toolchain = "wsl-gcc" }
+main-gcc-b2 = { ref = "74c21acd2d10b20ec39da693f706fc6a7cb07cb4", toolchain = "wsl-gcc" }  # fresh build of main-gcc: build-drift control
