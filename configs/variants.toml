@@ -51,3 +51,5 @@ main-native-gcc = { ref = "main", toolchain = "gcc" }
 branch-native-gcc = { ref = "HEAD", toolchain = "gcc" }
 main-native-clang = { ref = "main", toolchain = "clang" }
 branch-native-clang = { ref = "HEAD", toolchain = "clang" }
+# MSVC pmadd fix (pgm/fix/msvc-eigen-pmadd, on main): block products in the sparse LU solver without Eigen's generic pmadd
+pmadd = { ref = "13b63dccb9067e273eeb5dbd9aee9a8c4583987d" }

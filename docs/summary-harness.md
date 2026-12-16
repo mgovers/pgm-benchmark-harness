@@ -41,6 +41,8 @@ progress page and REST API, writing one SQLite file per campaign, plus an HTML a
 | **Gate** (`pgmbench gate`) after every step: a hint if the raw *or* the A/A-corrected change is > 1% at z ≥ 3 | Per-file-copy offsets reach ±2% on cheap cases, so neither raw nor corrected alone is trustworthy; flagging on either side errs towards investigating. |
 | **Confirm round** (`pgmbench confirm-plan`, 5 passes on the hinted cases only), reversed burden of proof: a hint clears only if the 90% upper bound of the change is < 2% (raw and corrected) | The adaptive phase spends trials on wide CIs, not on sign, but a hint must still *prove* it is small rather than merely fail to be significant. |
 | **Copy rotation** (`copies = k`): each slot cycles over k byte-identical env copies; main and control never on the same copy; schedule derived from the frozen plan | Turns the per-file-copy offset into measured variance (σ_c²/k added to the SE) instead of a fixed bias. No schema change; old campaigns resume unchanged. |
+| **Copy-offset SE per cost tier** (<1 ms, <10 ms, <100 ms, ≥100 ms of main), overall σ_c for tiers with < 5 cases | The common offset grows with cost (memory-heavy cases: 2–3.5% vs 0.1–0.2% overall); one σ_c over all cases made heavy rows look significant. |
+| **Aligned build variants** (`-al`: `-falign-functions=64` on GCC / clang, `/clang:-falign-functions=64` on clang-cl; `cxxflags` per variant) | Removes the function-offset-mod-64 lottery to tell layout from code changes in confirm rounds. MSVC has no such switch under LTCG (`[[msvc::align_function]]` is ignored there). Headline numbers stay on normal builds. |
 | Reproducibility: harness commit and worker fingerprint per campaign; inferred (`≈sha`) for campaigns from before it was recorded | Any number in a report can be traced to the exact harness code. |
 | Detail graphs: axis from point estimates and 2–98% CI quantiles; cut bars counted, full CI in hover | One very noisy case used to stretch the axis to ±500% (`ed71698`). |
 
@@ -57,6 +59,12 @@ progress page and REST API, writing one SQLite file per campaign, plus an HTML a
   n100000, clang-cl sym sc). See `docs/summary-pgm-3ph-tensor.md`.
 - clang sym pf +2–5% at batch ≥ 10 in one campaign but not in another with identical wheels: environmental
   (in-process check: calc +0.2% (SD 1.1)).
+- **Why layout hints only show up now**: they were there in generations 1–2 (e.g. MSVC sym pf n100000 +0.5…+0.9%
+  every generation, clang-cl sym sc +1.2% in gen 2) but the per-case report needs ~2% per case; the gate (13 Dec)
+  tests means over many cases (SE 0.1–0.5%) against 1%, 5–10× more sensitive to a shift common to many cases.
+- MSVC sym pf n10000 b100 +2…+9% in confirm rounds: **page faults**. Calculation time follows the page-fault count
+  (r ≈ 0.85, ~0.9 µs per fault, 53k–95k per calculation, same for main and branch); per-copy offsets of 2–3.5% are
+  per worker process (memory state), not per file copy, and differ between campaigns.
 - Consistent small sym "+" changes on GCC turned out to be mostly A/A offset: net of A/A they are ≤ +0.8% except
   sym sc. The remaining GCC sym se +0.8% was a temporary in the Eigen block assignment (fixed).
 

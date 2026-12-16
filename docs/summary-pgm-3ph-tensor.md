@@ -155,8 +155,28 @@ harness since).
 - `sym-1` (sym cases ≤ 2e4 µs/rep plus sentinels up to 3e6, 537 cases, 3 passes + adaptive, A/A-corrected):
   MSVC ≈ −2%, GCC +0.3…+0.7%, clang −0.5…−1.0%, clang-cl −1.1…−1.5%. Every gate hint cleared in a confirm round
   (90% upper bound < 2%).
-- `sym-2r` (2e4–3e5 µs/rep, 3 rotating file copies per slot) pass 1: hints on MSVC sym pf n100000 and clang-cl sym sc
-  persisted in the confirm round; both are layout effects (see above). Passes 2–3, `sym-3r` and `asymr` are running.
+- `sym-2r` (2e4–3e5 µs/rep, 3 rotating file copies per slot) and `sym-3r` (longer cases): done. Hints that persisted
+  in confirm rounds were layout (clang-cl sym sc, MSVC sym pf n100000, clang pf: instruction-identical hot code) or
+  memory placement (MSVC sym pf n10000 b100, below). `asymr`: pass 1 done, passes 2–3 running.
+
+Mean % change per case (± SD across cases), A/A-corrected, all staged campaigns so far (892 sym cases per compiler;
+asym from `asymr` pass 1); negative = faster:
+
+| | asym pf | asym sc | asym se | sym pf | sym sc | sym se |
+|---|---|---|---|---|---|---|
+| MSVC | −8.3% (±7.8) | −7.8% (±10.2) | −15.1% (±9.4) | −1.3% (±2.2) | −1.1% (±2.1) | −1.2% (±1.9) |
+| GCC | −4.9% (±8.2) | −3.4% (±6.8) | −8.3% (±6.8) | −0.4% (±1.7) | −0.9% (±2.4) | −0.0% (±1.3) |
+| clang | −0.2% (±8.2) | −2.9% (±10.1) | +0.4% (±4.5) | −0.6% (±1.8) | −0.3% (±1.7) | −0.3% (±1.5) |
+| clang-cl | −1.4% (±6.0) | −2.5% (±5.2) | +0.4% (±3.2) | −0.5% (±1.7) | −0.3% (±2.0) | −0.5% (±1.9) |
+
+Sym is not slower than main on any compiler or calculation type.
+
+**MSVC sym pf n10000 batch 100 (+2…+9% in confirm rounds) is memory, not code.** The same wheel measured −0.3% in
+an earlier campaign; per case it jumps between +0.3% and +9% across campaigns, also in PGM's own core timer. In
+fresh processes, the time of one calculation follows its page-fault count (r = 0.81–0.88, ~0.9 µs per fault;
+53k–95k faults per calculation, the same distribution for main and branch): the ~70 MB of batch input and output
+are first touched inside the calculation. Same-binary processes differ by ±5%. The update path is
+instruction-identical to main.
 
 ## Tests
 
@@ -166,14 +186,19 @@ clean.
 
 ## Remaining gaps
 
-- **Generation-3 evidence**: staged runs for medium / long sym cases and asym still running.
-- **clang / clang-cl asym se** is not faster than main (gen 2: +0.7% / +0.1%), where MSVC and GCC gain 7–15%. Not a
-  significant regression, but unexplained.
-- **Out of scope: MSVC `Eigen::internal::pmadd<Packet1cd>`** is an out-of-line 14-instruction function, ~33% of
-  samples in asym SE. On the branch all 30 remaining call sites are in `SparseLUSolver<ILSEGainBlock<…>>` (the
-  iterative linear SE's LU on plain Eigen 6×6 / 2×2 blocks, asym and sym); main has the same ones plus 96 from Eigen
-  expressions on the old 3×3 tensors, which the branch removed. A pre-existing LU-solver / Eigen issue, not part of
-  this branch; a separate follow-up from `main`.
+- **Generation-3 evidence**: `asymr` passes 2–3 and adaptive still running.
+- **clang / clang-cl asym se Newton-Raphson** is ~+1.5% (asymr pass 1 confirm; already in gen 1), where MSVC and GCC
+  gain 8–15%. Unexplained; the code differs (not a layout effect).
+- **Out of scope, separate branch: MSVC `Eigen::internal::pmadd<Packet1cd>`** (out of line, ~33% of samples in asym
+  SE) in `SparseLUSolver` block products. Fixed from `main` on `pgm/fix/msvc-eigen-pmadd` (`13b63dccb`, one file,
+  no platform-specific code): Eigen's lazy product for small fixed blocks uses the generic `pmadd`, which MSVC keeps
+  out of line under LTCG; the block products now accumulate per column with force-inlined packet ops. Microbenchmark
+  (MSVC, n1000, alternating fresh processes): asym / sym iterative linear SE −13% / −11%, asym NR SE −9%, asym
+  linear PF −9%, asym SC −10%, NR PF ±1%; sym NR SE and sym SC ±0.5% (12 rounds). Harness campaign `pmadd-msvc-1`
+  (59 cases n1000–10000, single and batch 10, 3 passes, A/A-corrected): asym −1…−11% per method, sym pf −2.5…−5%
+  (raw −0.2…−1.1%), sym se iterative linear −6.7%; nothing significantly slower.
+- **Review** (`docs/review-pgm-3ph-tensor.md`): no correctness issue; four likely clang-tidy errors (CI runs it with
+  warnings as errors), several simplifications, and comments to shorten.
 - **GCC `sqrt` / `arg` on vectors** are slower than main in microbenchmarks (errno handling); not visible end-to-end
   so far. `-fno-math-errno` would be a build-flag change, not a code change.
 - **macOS / Apple clang + libc++** not measured; the multiply fix is expected to apply (same Annex G shape in libc++).

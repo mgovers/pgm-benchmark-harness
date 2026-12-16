@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# MSVC pmadd fix (sparse LU solver block products) vs main: medium-size cases where the LU solve dominates;
+# about 10 minutes (random order, so a run stopped early still covers the cases evenly).
+[plan]
+name = "pmadd"
+reps = 3
+core_reps = 0
+warmup = 1
+passes = 3
+cooldown_s = 0.05
+max_rep_seconds = 10
+rep_timeout_factor = 15
+validate_samples = 32
+cost_budget = 2e4
+control = true
+control_env = "copy"
+order = "random"
+adaptive = false
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true, false]
+topology = ["radial", "light"]
+n_nodes = [1000, 10000]
+batch = ["single", 10]
+threading = [-1]
+load_scale = [1.0]
+output = ["node"]
