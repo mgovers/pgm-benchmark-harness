@@ -123,8 +123,10 @@ vs the tensor branch, same 59-case plan:
 | sym SE iterative linear | −3.9% (±3.6) | +1.7% (±1.0) | −3.2% (±3.3) | −3.6% (±3.9) |
 | sym SE Newton-Raphson | −3.8% (±1.6) | −0.2% (±2.5) | −1.9% (±4.0) | +0.9% (±7.9) |
 
-Asym PF / SC are about unchanged: the tensor branch already made the 3×3 path custom. GCC baseline is an older
-build (sym PF, unchanged code, reads +2..+3%: build drift / noise).
+Asym PF / SC are about unchanged: the tensor branch already made the 3×3 path custom. The GCC sym row above used
+an older baseline build (drift). Rerun against a fresh build of the exact base (`c2961ed36`), 56 sym cases × 6
+passes: **GCC sym +0.0% (±2.6, SE 0.3)**; SE iterative linear +0.4% (±1.0), SE Newton-Raphson −1.6% (±1.3), PF / SC
+within ±1.4%.
 
 ## Open
 

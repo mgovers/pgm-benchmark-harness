@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# pmadd plan, symmetric cases only, more passes; ~15 minutes.
+extends = "pmadd"
+
+[plan]
+name = "pmadd-sym"
+passes = 6
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [true]
+topology = ["radial", "light"]
+n_nodes = [1000, 10000]
+batch = ["single", 10]

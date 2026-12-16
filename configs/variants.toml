@@ -75,3 +75,5 @@ comb = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45" }
 comb-gcc = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "wsl-gcc" }
 comb-clang = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "wsl-clang" }
 comb-clangcl = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "clang-cl" }
+# tensor branch (c2961ed36, base of the combined branch), fresh GCC build
+tensor-gcc-b2 = { ref = "c2961ed3639f203af5818bd570642b7245378249", toolchain = "wsl-gcc" }
