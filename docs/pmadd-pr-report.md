@@ -4,7 +4,8 @@ SPDX-License-Identifier: MPL-2.0 -->
 
 # Sparse LU solver: block products without Eigen's generic `pmadd`
 
-> **Status (2026-12-16): candidate.** Faster on MSVC (asym −4%, sym −1.4%; block-heavy cases −5 to −11%), faster
+> **Status (2026-12-16): ready for PR** (`pgm/fix/msvc-eigen-pmadd` at `7ae0d19`: final form, `IdxRange` loops,
+> machine code byte-identical to the measured version on GCC 16 / clang 23; MSVC re-measured). Faster on MSVC (asym −4%, sym −1.4%; block-heavy cases −5 to −11%), faster
 > on all four compilers for asym SE Newton-Raphson (−7 to −11%), and otherwise neutral on GCC, clang and clang-cl
 > within the noise of short campaigns. One small confirmed cost: GCC sym SE iterative linear +1.5%.
 
@@ -98,6 +99,15 @@ Asym PF Newton-Raphson and SE Newton-Raphson use real-valued blocks, whose code 
 
 GCC 14 / clang 18 (cloud VM, real solver, 1500-node meshed grid, ±3%): GCC sym SE iterative linear −6.5%, asym PF
 linear +0.4%, asym SE iterative linear +0.6%; clang within ±3% except asym SE Newton-Raphson −14%.
+
+## 2×2 alternative tried (rejected)
+
+Eigen `Array2d` (packed doubles, no `pmadd`) for the 2×2 complex blocks, `pgm/experiment/pmadd-2x2-array2d`
+(`5b47993`): vectorised and stack-free on GCC 16 / clang 23, but sym SE iterative linear (same confirm plan) is
+MSVC −3.2%, GCC **+2.3%**, clang +0.8%, clang-cl −0.4% — worse than the final form on MSVC and GCC.
+
+Final form on MSVC (`7ae0d19`, microbenchmark as above): asym SE iterative linear −9.9%, sym −5.9%, asym SE
+Newton-Raphson −8.8%, asym PF linear −7.0%, asym SC −9.4%, Newton-Raphson PF −1.6 / +0.9%.
 
 ## Open
 

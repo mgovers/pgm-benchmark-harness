@@ -64,3 +64,9 @@ pmadd3 = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243" }
 pmadd3-gcc = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243", toolchain = "wsl-gcc" }
 pmadd3-clang = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243", toolchain = "wsl-clang" }
 pmadd3-clangcl = { ref = "9b8f06a6e9bf839076e52262e04f28b708a25243", toolchain = "clang-cl" }
+# pmadd final (IdxRange) and 2x2 Array2d variant
+pmadd4 = { ref = "7ae0d1943a97246423b6c95340faad1ca7e7f113" }
+a2d = { ref = "5b479931d277fb9be15682b424733998fd3c401e" }
+a2d-gcc = { ref = "5b479931d277fb9be15682b424733998fd3c401e", toolchain = "wsl-gcc" }
+a2d-clang = { ref = "5b479931d277fb9be15682b424733998fd3c401e", toolchain = "wsl-clang" }
+a2d-clangcl = { ref = "5b479931d277fb9be15682b424733998fd3c401e", toolchain = "clang-cl" }
