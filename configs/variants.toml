@@ -108,3 +108,32 @@ noeig2 = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1" }
 noeig2-gcc = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1", toolchain = "wsl-gcc" }
 noeig2-clang = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1", toolchain = "wsl-clang" }
 noeig2-clangcl = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1", toolchain = "clang-cl" }
+# no-Eigen diagnostic: kernels as plain loops instead of unrolled_for (a33c9e8, pgm/experiment/no-eigen-loops)
+noeigl = { ref = "a33c9e84f2c7836605484f0429d3872ab25fe36f" }
+noeigl-gcc = { ref = "a33c9e84f2c7836605484f0429d3872ab25fe36f", toolchain = "wsl-gcc" }
+noeigl-clangcl = { ref = "a33c9e84f2c7836605484f0429d3872ab25fe36f", toolchain = "clang-cl" }
+# PR#2 head with 1e308 fix, [[likely]] single test, nan test fix
+p2h = { ref = "35eb90664e41a46405f7c7b10d689dcef54f4fce" }
+p2h-gcc = { ref = "35eb90664e41a46405f7c7b10d689dcef54f4fce", toolchain = "wsl-gcc" }
+p2h-clang = { ref = "35eb90664e41a46405f7c7b10d689dcef54f4fce", toolchain = "wsl-clang" }
+p2h-clangcl = { ref = "35eb90664e41a46405f7c7b10d689dcef54f4fce", toolchain = "clang-cl" }
+# PR#3 head rebased on p2h
+p3h = { ref = "b7156af73db415f224c75e795eb6de2208afcd93" }
+p3h-gcc = { ref = "b7156af73db415f224c75e795eb6de2208afcd93", toolchain = "wsl-gcc" }
+p3h-clang = { ref = "b7156af73db415f224c75e795eb6de2208afcd93", toolchain = "wsl-clang" }
+p3h-clangcl = { ref = "b7156af73db415f224c75e795eb6de2208afcd93", toolchain = "clang-cl" }
+# PR#4 (no-Eigen) head on p2h
+p4h = { ref = "18132b7203b760d7ae094b485826e3b456afab7e" }
+p4h-gcc = { ref = "18132b7203b760d7ae094b485826e3b456afab7e", toolchain = "wsl-gcc" }
+p4h-clang = { ref = "18132b7203b760d7ae094b485826e3b456afab7e", toolchain = "wsl-clang" }
+p4h-clangcl = { ref = "18132b7203b760d7ae094b485826e3b456afab7e", toolchain = "clang-cl" }
+# PR#4 -wip: Copilot review fixes (overflow-safe right-upper solve)
+p4w = { ref = "859ea1e53fdabcb6c06f391f45d941b02d967ced" }
+p4w-gcc = { ref = "859ea1e53fdabcb6c06f391f45d941b02d967ced", toolchain = "wsl-gcc" }
+p4w-clang = { ref = "859ea1e53fdabcb6c06f391f45d941b02d967ced", toolchain = "wsl-clang" }
+p4w-clangcl = { ref = "859ea1e53fdabcb6c06f391f45d941b02d967ced", toolchain = "clang-cl" }
+# PR#4 + cheaper overflow check of the right-upper solve (cloud proposal 0e9bc36)
+p4p = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d" }
+p4p-gcc = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d", toolchain = "wsl-gcc" }
+p4p-clang = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d", toolchain = "wsl-clang" }
+p4p-clangcl = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d", toolchain = "clang-cl" }
