@@ -77,3 +77,34 @@ comb-clang = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "ws
 comb-clangcl = { ref = "02565a2022a6599f2bde3f1ce4054d8bb87f1f45", toolchain = "clang-cl" }
 # tensor branch (c2961ed36, base of the combined branch), fresh GCC build
 tensor-gcc-b2 = { ref = "c2961ed3639f203af5818bd570642b7245378249", toolchain = "wsl-gcc" }
+
+# Overnight 2026-12-16: new main (upstream main 4dd439657, 2026-12-15)
+nmain = { ref = "4dd439657e5e5d5b5b0254504a0f98195644a840" }
+nmain-gcc = { ref = "4dd439657e5e5d5b5b0254504a0f98195644a840", toolchain = "wsl-gcc" }
+nmain-clang = { ref = "4dd439657e5e5d5b5b0254504a0f98195644a840", toolchain = "wsl-clang" }
+nmain-clangcl = { ref = "4dd439657e5e5d5b5b0254504a0f98195644a840", toolchain = "clang-cl" }
+# PR#2 head (tensor-final, review fixes + main merge)
+final = { ref = "20f8481000f7d91329f3efa3935363e91824a9bb" }
+final-gcc = { ref = "20f8481000f7d91329f3efa3935363e91824a9bb", toolchain = "wsl-gcc" }
+final-clang = { ref = "20f8481000f7d91329f3efa3935363e91824a9bb", toolchain = "wsl-clang" }
+final-clangcl = { ref = "20f8481000f7d91329f3efa3935363e91824a9bb", toolchain = "clang-cl" }
+# -wip tip: divide fix + review fixes on PR#2
+wip = { ref = "10d6748bcf4895a2a5b08245d514f0fa7a3ebaa5" }
+wip-gcc = { ref = "10d6748bcf4895a2a5b08245d514f0fa7a3ebaa5", toolchain = "wsl-gcc" }
+wip-clang = { ref = "10d6748bcf4895a2a5b08245d514f0fa7a3ebaa5", toolchain = "wsl-clang" }
+wip-clangcl = { ref = "10d6748bcf4895a2a5b08245d514f0fa7a3ebaa5", toolchain = "clang-cl" }
+# PR#3 cherry-picked onto PR#2 head (pgm/experiment/pr3-on-final)
+pr3f = { ref = "e7ba5c9bc01b302c53c3f62685a3d70873016cf0" }
+pr3f-gcc = { ref = "e7ba5c9bc01b302c53c3f62685a3d70873016cf0", toolchain = "wsl-gcc" }
+pr3f-clang = { ref = "e7ba5c9bc01b302c53c3f62685a3d70873016cf0", toolchain = "wsl-clang" }
+pr3f-clangcl = { ref = "e7ba5c9bc01b302c53c3f62685a3d70873016cf0", toolchain = "clang-cl" }
+# no-Eigen experiment (pgm/experiment/no-eigen)
+noeig = { ref = "dbd5a748b10f7a9dd20eb910835256ce9b794985" }
+noeig-gcc = { ref = "dbd5a748b10f7a9dd20eb910835256ce9b794985", toolchain = "wsl-gcc" }
+noeig-clang = { ref = "dbd5a748b10f7a9dd20eb910835256ce9b794985", toolchain = "wsl-clang" }
+noeig-clangcl = { ref = "dbd5a748b10f7a9dd20eb910835256ce9b794985", toolchain = "clang-cl" }
+# no-Eigen with -O2 vectorising kernels (85665679c) + MSVC capture fix (052b10041, pgm/experiment/no-eigen-msvc-fix)
+noeig2 = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1" }
+noeig2-gcc = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1", toolchain = "wsl-gcc" }
+noeig2-clang = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1", toolchain = "wsl-clang" }
+noeig2-clangcl = { ref = "052b10041794b5867c4fa63d0d496747ebad87a1", toolchain = "clang-cl" }

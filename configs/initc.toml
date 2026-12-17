@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Model-construction cases of the asym n10000 init hint (b-final-asym-msvc, overnight 2026-12-17), 5 passes.
+# 6 case(s) of the gate's regression hints, 5 passes, no adaptive phase. `pgmbench gate` on the
+# confirm campaign re-evaluates the rows below on its trials.
+[plan]
+name = "initc"
+reps = 3
+core_reps = 3
+warmup = 1
+passes = 5
+cooldown_s = 0.5
+max_rep_seconds = 10
+rep_timeout_factor = 15
+validate_samples = 32
+cost_budget = 3000000.0
+control = true
+control_env = "copy"
+order = "random"
+adaptive = false
+max_trials = 10
+target_ci = 0.02
+adaptive_max_cost = 200000.0
+copies = 3
+baseline = "nmain"
+candidate = "final"
+case_ids = ["sc.-.asym.heavy.n10000.binit.t-1", "sc.-.asym.light.n10000.binit.t-1", "sc.-.asym.radial.n10000.binit.t-1", "se.-.asym.heavy.n10000.binit.t-1", "se.-.asym.light.n10000.binit.t-1", "se.-.asym.radial.n10000.binit.t-1"]
+confirm_of = "b-final-asym-msvc"
+
+
+[dims]
+calc = ["pf", "se", "sc"]
+symmetric = [false]
+topology = ["radial", "light", "heavy"]
+n_nodes = [10, 100, 1000, 10000, 100000]
+batch = ["init", "single", 1, 10, 100, 1000, 10000]
+threading = [-1]
+load_scale = [1.0, 20.0]
+output = ["node"]
+
+[[plan.confirm_rows]]
+sym = "asym"
+group = "init"
+dim = "n_nodes"
+value = "10000"
+n = 6
+mean = 0.14079859318786717
+se = 0.024078554395537053
+z = 5.847468700777323
+raw_mean = 0.12969771677844397
+raw_se = 0.01888255315245174
+raw_z = 6.868653604801522
+aa_mean = -0.011100876409423198
+aa_se = 0.00928494881761156
+aa_z = -1.1955775554052825
+subset = "n_nodes=10000"
+case_ids = ["sc.-.asym.heavy.n10000.binit.t-1", "sc.-.asym.light.n10000.binit.t-1", "sc.-.asym.radial.n10000.binit.t-1", "se.-.asym.heavy.n10000.binit.t-1", "se.-.asym.light.n10000.binit.t-1", "se.-.asym.radial.n10000.binit.t-1"]
+confirm_of = "b-final-asym-msvc"
+trigger = "raw+corrected"

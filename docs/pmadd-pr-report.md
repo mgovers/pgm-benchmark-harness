@@ -128,6 +128,20 @@ an older baseline build (drift). Rerun against a fresh build of the exact base (
 passes: **GCC sym +0.0% (±2.6, SE 0.3)**; SE iterative linear +0.4% (±1.0), SE Newton-Raphson −1.6% (±1.3), PF / SC
 within ±1.4%.
 
+On the current PR #2 head (`20f848100`, review fixes + main merged), PR #3 cherry-picked (`e7ba5c9bc`) vs that head,
+59-case plan, 9 passes with copy rotation (3 file copies per build):
+
+| | MSVC | GCC | clang | clang-cl |
+|---|---|---|---|---|
+| asym rows | −0.5% (±3.0) | −1.0% (±2.6) | −0.6% (±3.0) | −0.3% (±2.8) |
+| sym rows | +1.3% (±2.2) | −0.7% (±1.5) | +1.1% (±2.1) | +0.9% (±2.3) |
+| asym SE Newton-Raphson | −6.4% | −6.6% | −8.5% | −6.6% |
+| asym SE iterative linear | −5.8% | −1.0% | −0.5% | +1.2% |
+| asym PF Newton-Raphson | −1.9% | −2.6% | −1.0% | −2.5% |
+
+The Newton-Raphson SE gain holds on all compilers; the asym totals above (without copy rotation) were partly a
+file-copy offset. Details: `docs/overnight-2026-12-17.md`.
+
 ## Open
 
 - **GCC sym SE iterative linear +1.5%** (2×2 complex blocks). Confirm run (12 cases: radial / lightly meshed,

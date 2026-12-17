@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# pmadd-sym.toml with copy rotation (3 file copies per slot, see asymr.toml) and 9 passes: overnight reruns.
+[plan]
+extends = "pmadd-sym"
+name = "pmadd-symr"
+copies = 3
+passes = 9
