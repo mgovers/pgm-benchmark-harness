@@ -27,7 +27,7 @@ p,li{max-width:72ch}
 .lede{font-size:18px;color:var(--mute);max-width:70ch}
 .top{border-bottom:1px solid var(--rule)}
 .alt{background:var(--band)}
-.kf{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:18px;margin-top:24px}
+.kf{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:18px;margin-top:24px}
 .kf div{border-top:3px solid var(--teal);padding-top:10px}
 .kf div.warn{border-top-color:var(--claret)}
 .kf b{display:block;font:700 clamp(28px,3.4vw,40px)/1.05 Inter,sans-serif;color:var(--teal)}
@@ -65,8 +65,10 @@ code{font-size:.92em;overflow-wrap:anywhere}
 <h1>No-Eigen on top of PR #2 is fastest on MSVC and GCC; PR #3 is the safe gain on every compiler</h1>
 <p class="lede">Overnight 16–17 Dec 2026, dedicated machine, fresh builds, one timing job at a time. Change in run time against the new main (<code>4dd439657</code>); negative is faster. MSVC and GCC lead.</p>
 <div class="kf">
-<div><b>−24.1%</b><span>GCC, asym, main + #2 + no-Eigen</span></div>
-<div><b>−14.1%</b><span>MSVC, asym, main + #2 + no-Eigen</span></div>
+<div><b>−14.1%</b><span>MSVC, asym, main + #2 + no-Eigen (#2 alone −4.8%)</span></div>
+<div><b>−24.1%</b><span>GCC, asym, main + #2 + no-Eigen (#2 alone −5.3%)</span></div>
+<div><b>−6.2%</b><span>MSVC, sym, main + #2 + no-Eigen (#2 alone −0.3%)</span></div>
+<div><b>−5.9%</b><span>GCC, sym, main + #2 + no-Eigen (#2 alone −0.7%)</span></div>
 <div><b>−29.5%</b><span>MSVC, asym SE Newton-Raphson, main + #2 + #3</span></div>
 <div class="warn"><b>+4.1%</b><span>clang-cl, asym SE Newton-Raphson, main + #2 + no-Eigen (#3 gives −5.0%)</span></div>
 </div>
