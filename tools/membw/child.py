@@ -61,9 +61,13 @@ def run(threading: int, reps: int) -> dict:
     return {"wall": wall, "cpu": cpu}
 
 
-def stream(seconds: float, mb: int) -> dict:
+def stream(seconds: float, mb: int, ready: bool = False) -> dict:
     n = int(mb * 1024 * 1024) // 8
     a, b, c = np.zeros(n), np.ones(n), np.full(n, 2.0)
+    if ready:  # hog: tell the driver it is running, after allocation and a first pass
+        np.multiply(c, 3.0, out=a)
+        sys.stdout.write(json.dumps({"ready": True}) + "\n")
+        sys.stdout.flush()
     moved, t0 = 0, time.perf_counter()
     while time.perf_counter() - t0 < seconds:
         np.multiply(c, 3.0, out=a)
@@ -84,7 +88,7 @@ def main() -> None:
             elif cmd == "run":
                 out = run(msg["threading"], msg["reps"])
             else:
-                out = stream(msg["seconds"], msg["mb"])
+                out = stream(msg["seconds"], msg["mb"], msg.get("ready", False))
             out["ok"] = True
         except Exception as e:  # noqa: BLE001 -- reported to the driver
             out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
