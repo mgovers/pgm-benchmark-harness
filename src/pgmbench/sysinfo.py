@@ -159,7 +159,11 @@ def host_info() -> dict:
 
 def parse_stop_at(value: str | None, now: dt.datetime | None = None) -> dt.datetime | None:
     """'never' -> None; '07:30' or '07:30:00' -> next occurrence (local time); '+8h' / '+90m' relative (unit
-    required); anything else must be an ISO datetime."""
+    required); anything else must be an ISO datetime.
+
+    A clock time is today if it is not strictly in the past, else tomorrow (overnight use: start 22:00, stop 07:00).
+    'HH:MM' compares at minute resolution, so starting anywhere within minute HH:MM yields today's HH:MM, i.e. "stop
+    immediately", instead of rolling over to tomorrow. 'HH:MM:SS' compares at second resolution."""
     if not value:
         return None
     now = now or dt.datetime.now()
@@ -178,7 +182,8 @@ def parse_stop_at(value: str | None, now: dt.datetime | None = None) -> dt.datet
             raise ValueError(f"cannot parse stop time {value!r}")
         h, m, sec = (parts + [0])[:3]
         t = now.replace(hour=h, minute=m, second=sec, microsecond=0)
-        return t if t > now else t + dt.timedelta(days=1)
+        ref = now if len(parts) == 3 else now.replace(second=0, microsecond=0)
+        return t if t >= ref else t + dt.timedelta(days=1)
     try:
         return dt.datetime.fromisoformat(value)
     except ValueError as e:

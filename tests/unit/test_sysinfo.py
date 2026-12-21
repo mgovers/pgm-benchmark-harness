@@ -38,6 +38,22 @@ def test_parse_stop_at(value: str | None, expected: dt.datetime | None) -> None:
 
 
 @pytest.mark.parametrize(
+    ("now", "value", "expected"),
+    [
+        (dt.datetime(2026, 12, 10, 7, 30, 0), "07:30", dt.datetime(2026, 12, 10, 7, 30)),  # exactly HH:MM: today
+        (dt.datetime(2026, 12, 10, 7, 30, 42), "07:30", dt.datetime(2026, 12, 10, 7, 30)),  # within the minute: today
+        (dt.datetime(2026, 12, 10, 7, 31, 0), "07:30", dt.datetime(2026, 12, 11, 7, 30)),  # past: tomorrow
+        (dt.datetime(2026, 12, 10, 7, 29, 59), "07:30", dt.datetime(2026, 12, 10, 7, 30)),  # future: today
+        (dt.datetime(2026, 12, 10, 22, 0, 0), "07:00", dt.datetime(2026, 12, 11, 7, 0)),  # overnight
+        (dt.datetime(2026, 12, 10, 7, 30, 0), "07:30:00", dt.datetime(2026, 12, 10, 7, 30)),
+        (dt.datetime(2026, 12, 10, 7, 30, 1), "07:30:00", dt.datetime(2026, 12, 11, 7, 30)),
+    ],
+)
+def test_parse_stop_at_clock_boundaries(now: dt.datetime, value: str, expected: dt.datetime) -> None:
+    assert sysinfo.parse_stop_at(value, now=now) == expected
+
+
+@pytest.mark.parametrize(
     ("value", "msg"), [("+8", "needs a unit"), ("7:30:00:00", "cannot parse"), ("tomorrow", "cannot parse")]
 )
 def test_parse_stop_at_errors(value: str, msg: str) -> None:
