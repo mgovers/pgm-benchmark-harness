@@ -196,6 +196,12 @@ def main() -> None:
     configs_wsl = [(t, tuple(range(t))) for t in (1, 2, 4, 6, 8, 12, 16) if t <= n_vcpu] + (
         [(n_vcpu, tuple(range(n_vcpu)))] if n_vcpu > 16 else []
     )
+
+    # WSL children are pinned with taskset to virtual CPUs 0..n_vcpu-1, not to Windows logical processors
+    def is_wsl(v: str) -> bool:
+        return load_build_infos([v])[v].get("platform") == "wsl"
+
+    wsl_others = [x for x in range(n_vcpu) if x != bench]
     # other cores (one logical processor each), then the hyperthread siblings, the benchmark core's own last
     sibling = {s["lp"]: s["core"] for s in sysinfo.cpu_sets()}
     rest = sorted((lp for lp in sibling if lp not in pcores + ecores), key=lambda lp: sibling[lp] == sibling[bench])
@@ -231,7 +237,9 @@ def main() -> None:
         if "stream" in exps:
             for k in range(1, len(pcores + ecores) + 1) if not a.quick else (1, 2):
                 guard()
-                cpus = (pcores + ecores)[:k]
+                cpus = list(range(k)) if is_wsl(a.variants[0]) else (pcores + ecores)[:k]
+                if len(cpus) < k:
+                    break
                 kids = [Child(a.variants[0], [lp]) for lp in cpus]
                 for kid in kids:
                     kid.send({"cmd": "stream", "seconds": 2.0 if a.quick else 6.0, "mb": 256})
@@ -272,7 +280,10 @@ def main() -> None:
                     for hog, k in rng.sample([(h, k) for h in ("bw", "cpu") for k in ks], 2 * len(ks)):
                         if hog == "cpu" and k == 0:
                             continue  # same as bw k=0
-                        hogs = Hogs(v, others[:k], 256 if hog == "bw" else 1 / 64)
+                        hog_cpus = (wsl_others if is_wsl(v) else others)[:k]
+                        if len(hog_cpus) < k:
+                            continue  # fewer virtual CPUs in WSL than host logical processors
+                        hogs = Hogs(v, hog_cpus, 256 if hog == "bw" else 1 / 64)
                         try:
                             res = kid.ask({"cmd": "run", "threading": 1, "reps": reps})
                         finally:
