@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Martijn Govers <martygovers@hotmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Broad symmetric run with copy rotation: the symmetric counterpart of asymr.toml (full plan, symmetric cases only,
+# no cost_min, copies = 3). Used for PR #4 vs PR #2 on all four compilers.
+[plan]
+extends = "full"
+name = "symr"
+copies = 3
+
+[dims]
+symmetric = [true]

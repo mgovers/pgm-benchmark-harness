@@ -137,3 +137,8 @@ p4p = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d" }
 p4p-gcc = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d", toolchain = "wsl-gcc" }
 p4p-clang = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d", toolchain = "wsl-clang" }
 p4p-clangcl = { ref = "0e9bc363fcdd4d72e65ef58a94356e7a9fe0e15d", toolchain = "clang-cl" }
+# PR#4 final (#1772 -wip: std::abs asserts + #1770 CI fixes, a8a168299 on pgm/feature/no-eigen-in-lu-solver-wip)
+p4f = { ref = "a8a168299f4d8c62ec69d963a1dc446b5c15c961" }
+p4f-gcc = { ref = "a8a168299f4d8c62ec69d963a1dc446b5c15c961", toolchain = "wsl-gcc" }
+p4f-clang = { ref = "a8a168299f4d8c62ec69d963a1dc446b5c15c961", toolchain = "wsl-clang" }
+p4f-clangcl = { ref = "a8a168299f4d8c62ec69d963a1dc446b5c15c961", toolchain = "clang-cl" }
