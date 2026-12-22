@@ -101,6 +101,10 @@ dependency in the build.
 5. Right-upper triangular solve multiplies by the reciprocal of the diagonal. Precondition, stated in an
    `assert(is_normal(...))`: `factorize_block_in_place` already throws `SparseMatrixError` unless every U diagonal entry
    is normal, so the reciprocal (`divide_unchecked`, new one-line `double` overload) is finite.
+6. Scalar sparse LU solve: the backward substitution multiplies by the reciprocal of the U diagonal (`divide`, with the
+   `std::complex` fallback) instead of dividing. A complex quotient (`__divdc3`) is stored as two 8-byte halves; clang
+   vectorises the textbook product in `subtract_dot` and reads that value back as one 16-byte load, which cannot be
+   forwarded from the two stores. The product is stored as one value, and the out-of-line division call is gone.
 
 C++23, concepts / ranges, `IdxRange`; no platform- or compiler-specific code. Results differ from main at ulp level.
 
@@ -148,23 +152,39 @@ vs main (#1770 + this, composed per case):
 | State estimation | 221 | −14.7% (±9.3) | −12.4% (±13.3) | −7.4% (±7.7) | −3.2% (±4.5) |
 | Model construction | 45 | +2.9% (±6.7) | +1.4% (±9.5) | +2.0% (±12.4) | +1.3% (±5.1) |
 
+The tables above were measured before change 6. **Change 6** (sparse LU solve, timed on the 311 symmetric cases of
+the confirm rounds, 2 passes, vs the head without it):
+
+| | cases | MSVC | GCC 16 | clang 23 | clang-cl |
+|---|---|---|---|---|---|
+| **sym, all** | 311 | −3.3% (±5.2) | −1.8% (±4.3) | −3.8% (±5.9) | −0.5% (±2.4) |
+| PF iterative current | 131 | −4.8% (±6.9) | −2.2% (±4.3) | −5.3% (±6.0) | −0.6% (±2.9) |
+| PF linear current | 132 | −1.9% (±3.0) | −1.7% (±4.7) | −3.0% (±5.1) | −0.4% (±1.7) |
+| Short circuit | 48 | −3.2% (±3.3) | −1.3% (±3.0) | −1.9% (±6.7) | −0.4% (±2.4) |
+
+The gain is largest on radial and lightly meshed grids at batch 100 to 10,000 (clang and MSVC −10 to −14%, GCC −3 to
+−7%); heavily meshed grids change little.
+
+**Resolved items** from the confirm rounds:
+
+- clang, symmetric power flow, iterative current, +2.9% (±0.7) vs #1770: caused by the store-forwarding stall above
+  (it grew with batch size, on radial and lightly meshed grids only). Reverting only the scalar product to
+  `std::complex` removed it (−2.6% ±4.2) but cost GCC +1.4% (±3.5); change 6 removes it on every compiler.
+- GCC, asymmetric Newton-Raphson power flow, 10,000 nodes, radial, single scenario (+12% in single-pass runs): with 3
+  passes −1.1% (single scenario) / −0.0% (batch 1). The earlier rounds were unpaired and inconsistent.
+
 **Open items** (small, confirmed with a second trial, not explained):
 
-- clang, symmetric power flow, iterative current: +2.9% (±0.7) pooled (+3.1% A/A-corrected). Symmetric PF linear current
-  +1.2% and lightly meshed short circuit +1.2% on clang are within ~2.5% at the 90% bound.
-- clang-cl, symmetric short circuit, 100,000 nodes: +2.2% (±0.6).
-- GCC, asymmetric Newton-Raphson power flow, 10,000 nodes, radial, single scenario: +12% vs #1770 (+11.8% in the broad
-  run, +12.2% in a repeat). A memory-bandwidth check (STREAM-style hogs on 1 to 13 cores, 3 rounds) shows no systematic
-  growth with bandwidth pressure, so it is compute / latency bound, not bandwidth. The other slower case from the earlier
-  run (100,000 nodes) did not reproduce (−4.7%).
+- clang-cl, symmetric short circuit, 100,000 nodes: +2.2% (±0.6), lightly meshed grids +3 to +5%. Not affected by
+  change 6 (−0.2% ±1.5) or by the `std::complex` product revert.
 - Model construction at 10,000 nodes on the Windows builds (MSVC, clang-cl) is +5 to +15% slower in single-pass runs, but not
   with more passes or confirm rounds (clang-cl: +0.9%). The construction code is unchanged by this PR (only `#include
   <Eigen/Core>` lines removed; sparse/dense LU and block products are created lazily at the first calculation), so this
   is most likely code layout or allocation behaviour at a size threshold, not computation. The same pattern appears
   between #1770 and main.
 
-Other single-pass hints (MSVC: all four; clang-cl model construction) disappeared in the confirm rounds. The clang and
-clang-cl items above and the GCC Newton-Raphson case are the only ones left open.
+Other single-pass hints (MSVC: all four; clang-cl model construction) disappeared in the confirm rounds. The clang-cl
+short-circuit item is the only one left open.
 
 **Final head.** The branch head with the CI fixes (`a8a168299`) was timed against the benchmarked head (59-case plan, 3
 passes): within noise on GCC (sym −0.3% ±1.8, asym −1.1% ±2.1), clang (+0.6% / −0.7%) and clang-cl (−0.9% / −0.7%); MSVC
@@ -185,5 +205,6 @@ clang-cl −20%. Single builds, differences under ~10% are noise. Library size w
 ### Tests
 
 MSVC Release and Debug (asserts on): C++ unit, validation, API and CLI tests 287/287 (ctest). With the CI fixes: GCC 16
-(ASan/UBSan, LTO, also with `-march=x86-64-v3`) and clang 23 (ASan/UBSan), all targets: 284/284. Full GCC / clang / macOS: CI.
+(ASan/UBSan, LTO, also with `-march=x86-64-v3`) and clang 23 (ASan/UBSan), all targets: 284/284; with change 6, clang
+23 (ASan/UBSan): 284/284. Full GCC / clang / macOS: CI.
 ````
