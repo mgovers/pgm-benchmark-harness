@@ -152,3 +152,8 @@ p4y = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef" }
 p4y-gcc = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "wsl-gcc" }
 p4y-clang = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "wsl-clang" }
 p4y-clangcl = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "clang-cl" }
+# Candidate: p4y + scalar factorization with one reciprocal per pivot (pgm/experiment/p4f-reciprocal-solve)
+p4z = { ref = "09d880e830e34e3bdcb238aef33ea84951258b2d" }
+p4z-gcc = { ref = "09d880e830e34e3bdcb238aef33ea84951258b2d", toolchain = "wsl-gcc" }
+p4z-clang = { ref = "09d880e830e34e3bdcb238aef33ea84951258b2d", toolchain = "wsl-clang" }
+p4z-clangcl = { ref = "09d880e830e34e3bdcb238aef33ea84951258b2d", toolchain = "clang-cl" }
