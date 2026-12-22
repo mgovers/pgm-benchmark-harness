@@ -147,3 +147,8 @@ p4x-clang = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0", toolchain = "wsl
 p4x = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0" }
 p4x-gcc = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0", toolchain = "wsl-gcc" }
 p4x-clangcl = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0", toolchain = "clang-cl" }
+# Candidate fix: PR#4 final (p4f) with the sparse-LU diagonal solve as a reciprocal product (pgm/experiment/p4f-reciprocal-solve)
+p4y = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef" }
+p4y-gcc = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "wsl-gcc" }
+p4y-clang = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "wsl-clang" }
+p4y-clangcl = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "clang-cl" }
