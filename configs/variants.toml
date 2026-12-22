@@ -144,3 +144,6 @@ p4f-clang = { ref = "a8a168299f4d8c62ec69d963a1dc446b5c15c961", toolchain = "wsl
 p4f-clangcl = { ref = "a8a168299f4d8c62ec69d963a1dc446b5c15c961", toolchain = "clang-cl" }
 # Diagnostic: PR#4 head with the scalar sparse-LU product back to std::complex (pgm/experiment/p4h-scalar-std-mul)
 p4x-clang = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0", toolchain = "wsl-clang" }
+p4x = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0" }
+p4x-gcc = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0", toolchain = "wsl-gcc" }
+p4x-clangcl = { ref = "e9ecad950306a4df85e53b2f05cf6af4c80d9ae0", toolchain = "clang-cl" }
