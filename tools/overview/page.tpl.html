@@ -214,6 +214,26 @@ code{font-size:.92em;overflow-wrap:anywhere}
 </tbody></table></div>
 </div></section>
 
+<section class="band" id="final"><div class="in">
+<h2>Update 21–22 December: final heads, 3-pass asymmetric run, broad symmetric run</h2>
+<p class="lede">#1770 (“#2”) and #1772 (“#4”) with their CI fixes. Broad plans (up to 937 cases, 10 to 100 000 nodes, single calculations and batches), asymmetric with 3 passes per case, symmetric with 1 pass plus confirm rounds. Change = geometric mean over cases, (±) = SD across cases. Same colours as above.</p>
+<div class="kf">
+<div><b>−24.2%</b><span>GCC, asym, #4 vs main (819 cases)</span><small>#2 −5.6%, #4 vs #2 −19.7%</small></div>
+<div><b>−20.8%</b><span>MSVC, asym, #4 vs main</span><small>#2 −9.9%, #4 vs #2 −12.1%</small></div>
+<div><b>−5.9%</b><span>MSVC and GCC, sym, #4 vs #2 (879 cases)</span><small>SE −14.7% / −12.4%</small></div>
+<div class="warn"><b>+12%</b><span>GCC, asym NR power flow, 10 000 nodes radial, #4 vs #2</span><small>compute-bound (membw check)</small></div>
+</div>
+@@T_FINAL_ASYM@@
+@@T_FINAL_SYM@@
+<ul>
+<li><b>#2 vs main:</b> asym −9.9% MSVC, −5.6% GCC, neutral on clang (−0.6%) and clang-cl (−0.9%); SE is the biggest win on MSVC (−15.5%) and GCC (−8.0%).</li>
+<li><b>#4 vs #2:</b> asym −12.1% MSVC, −19.7% GCC, −8.5% clang, −2.6% clang-cl; sym −5.9% MSVC and GCC, −3.2% clang, −1.7% clang-cl. State estimation gains most (sym −14.7% MSVC, −12.4% GCC).</li>
+<li><b>Open, small, confirmed:</b> clang sym PF iterative current +2.9% (±0.7) and clang-cl sym SC at 100 000 nodes +2.2% (±0.6); GCC asym Newton-Raphson PF, 10 000 nodes radial, +12% (not bandwidth: no growth under memory-bandwidth hogs). Not explained.</li>
+<li><b>Model construction</b> at 10 000 nodes on the Windows builds is +5 to +15% in single-pass runs but disappears with more passes or a confirm round. The construction code is unchanged, so this is most likely code layout; the totals for construction are within noise (+0.4 to +2.9%).</li>
+<li><b>CI fixes:</b> #1770: an unused variable (clang) and a validation residual tolerance 1e-7 → 1e-6 (GCC x86-64-v3 FMA contraction rounding of an exactly determined case); #1772: <code>abs</code> → <code>std::abs</code> in <code>voltage_sensor.hpp</code>. The final #1772 head times the same as the benchmarked head, except one MSVC row (sym PF, 10 000 nodes, +2.6%, likely layout).</li>
+</ul>
+</div></section>
+
 <section class="band alt"><div class="in two">
 <div>
 <h2>How these numbers were made</h2>

@@ -53,6 +53,40 @@ def bars(row, plan="pmaddr"):
     return "".join(out).replace(">-", ">−")
 
 
+FN = jload("final")
+GN = [
+    ("all", "All (excl. construction)"),
+    ("pf", "Power flow"),
+    ("sc", "Short circuit"),
+    ("se", "State estimation"),
+    ("init", "Model construction"),
+]
+
+
+def ftable(caption, keys):
+    """Heat-map table for the 21-22 December runs: one column group per (data key, title) in `keys`."""
+    h = ['<div class="scroll"><table><caption>' + caption + "</caption><thead><tr><th></th>"]
+    h += [f'<th colspan="4" class="grp">{t}</th>' for _, t in keys]
+    h.append("</tr><tr><th></th>" + "".join(f"<th>{n}</th>" for _ in keys for n in KN) + "</tr></thead><tbody>")
+    for g, name in GN:
+        h.append(f'<tr class="tot"><th>{name}</th>' if g == "all" else f"<tr><th>{name}</th>")
+        for key, _ in keys:
+            for j, k in enumerate(K):
+                c = FN[key][k][g]
+                m = c["mean"]
+                a = min(0.95, 0.04 * abs(m))
+                bg = "var(--n0)" if abs(m) < 1 else f"rgb(var(--{'g' if m < 0 else 'r'}) / calc(var(--amp) * {a:.2f}))"
+                fg = "var(--si)" if a > 0.6 and m < 0 else "inherit"
+                cls = ' class="g0"' if j == 0 else ""
+                tip = f"{m:+.1f}% ± {c['sd']:.1f} (SD over {c['n']} cases)"
+                h.append(
+                    f'<td{cls} style="background:{bg};color:{fg}" title="{tip}">{m:+.1f}% <small>(±{c["sd"]:.1f})</small></td>'
+                )
+        h.append("</tr>")
+    h.append("</tbody></table></div>")
+    return "".join(h).replace(">-", ">−")
+
+
 page = Path("tools/overview/page.tpl.html").read_text(encoding="utf-8")
 page = (
     page.replace("@@BARS_ALL@@", bars("asym|all|all"))
@@ -64,6 +98,17 @@ page = (
     .replace("@@T_ASYM@@", T["asym"])
     .replace("@@T_SYM@@", T["sym"])
     .replace("@@T_SYMR@@", T["symr"])
+    .replace(
+        "@@T_FINAL_ASYM@@",
+        ftable(
+            "Asymmetric, broad run, 3 passes (849 cases): #2 vs main, #4 vs #2, #4 vs main",
+            [("p2_asym", "#2 vs main"), ("p4_asym", "#4 vs #2"), ("p4_vs_main_asym", "#4 vs main")],
+        ),
+    )
+    .replace(
+        "@@T_FINAL_SYM@@",
+        ftable("Symmetric, broad run, 1 pass (937 planned, 924 completed cases): #4 vs #2", [("p4_sym", "#4 vs #2")]),
+    )
 )
 Path("docs/overview/index.html").write_text(page, encoding="utf-8")
 print("ok", len(page))
