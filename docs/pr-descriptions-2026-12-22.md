@@ -115,7 +115,9 @@ The #1770 fixes (unused variable in `test_shunt.cpp`, residual `atol` 1e-6) are 
 `<Eigen/Core>` the unqualified `abs(double)` binds to the integer `::abs` (`-Wabsolute-value`, and a difference below
 1 rad truncates to 0, so the assert would fire on valid input in debug builds). Now `std::abs`. All other unqualified
 `abs(`/`sqrt(` in the headers take custom arrays (ADL) or are comments; a clang 23 debug build of every target compiles
-with `-Werror`.
+with `-Werror`. The dense LU unit test compared a solve on a column view with a solve on the full matrix with `==`;
+with GCC and `-march=x86-64-v3` (as the CI GCC build) the two are contracted to FMA differently and differ in the last
+bit, so it now compares with a relative tolerance of 1e-12.
 
 ### Performance
 
@@ -165,6 +167,22 @@ the confirm rounds, 2 passes, vs the head without it):
 The gain is largest on radial and lightly meshed grids at batch 100 to 10,000 (clang and MSVC −10 to −14%, GCC −3 to
 −7%); heavily meshed grids change little.
 
+Change 6 on the broad runs, vs the head without it (symmetric 3 passes, asymmetric 1 pass):
+
+| | cases | MSVC | GCC 16 | clang 23 | clang-cl |
+|---|---|---|---|---|---|
+| **sym, all (excl. construction)** | 879 | −1.5% (±3.7) | −0.3% (±3.3) | −1.2% (±3.9) | −0.2% (±2.1) |
+| Power flow | 525 | −2.1% (±4.2) | −0.5% (±3.3) | −1.5% (±4.2) | −0.3% (±2.1) |
+| Short circuit | 133 | −2.2% (±2.8) | −0.1% (±4.4) | −1.9% (±4.0) | +0.2% (±2.7) |
+| State estimation | 221 | +0.4% (±1.9) | +0.1% (±2.5) | +0.1% (±2.6) | −0.0% (±1.8) |
+| **asym, all (excl. construction)** | 819 | +0.5% (±2.9) | +0.9% (±7.9) | +0.6% (±8.0) | +0.7% (±3.7) |
+
+State estimation and all asymmetric calculations use block matrices, where change 6 is not compiled in; differences
+there are code layout. The asymmetric single-pass hints (MSVC iterative current +1.3%, clang-cl lightly meshed +1.1%,
+clang single scenario) disappeared in 2-pass confirm rounds. Also tried: one reciprocal per pivot in the scalar
+factorization (instead of one division per L entry); slightly slower on every compiler (clang +1.5% ±4.6, others +0.4
+to +0.5%), not included.
+
 **Resolved items** from the confirm rounds:
 
 - clang, symmetric power flow, iterative current, +2.9% (±0.7) vs #1770: caused by the store-forwarding stall above
@@ -181,7 +199,8 @@ The gain is largest on radial and lightly meshed grids at batch 100 to 10,000 (c
   with more passes or confirm rounds (clang-cl: +0.9%). The construction code is unchanged by this PR (only `#include
   <Eigen/Core>` lines removed; sparse/dense LU and block products are created lazily at the first calculation), so this
   is most likely code layout or allocation behaviour at a size threshold, not computation. The same pattern appears
-  between #1770 and main.
+  between #1770 and main, and again for change 6 alone, which does not touch construction at all (asymmetric, confirm
+  round: MSVC +8.0% ±1.0, clang-cl +5.1% ±1.7; GCC −1.1%).
 
 Other single-pass hints (MSVC: all four; clang-cl model construction) disappeared in the confirm rounds. The clang-cl
 short-circuit item is the only one left open.
@@ -205,6 +224,7 @@ clang-cl −20%. Single builds, differences under ~10% are noise. Library size w
 ### Tests
 
 MSVC Release and Debug (asserts on): C++ unit, validation, API and CLI tests 287/287 (ctest). With the CI fixes: GCC 16
-(ASan/UBSan, LTO, also with `-march=x86-64-v3`) and clang 23 (ASan/UBSan), all targets: 284/284; with change 6, clang
-23 (ASan/UBSan): 284/284. Full GCC / clang / macOS: CI.
+(ASan/UBSan, LTO) and clang 23 (ASan/UBSan), all targets: 284/284. Branch head (change 6 and the dense LU test fix):
+GCC 16 (ASan/UBSan, LTO, `-march=x86-64-v3`) and clang 23 (ASan/UBSan), all targets: 284/284. Full GCC / clang / macOS:
+CI.
 ````
