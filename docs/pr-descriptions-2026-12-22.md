@@ -190,11 +190,13 @@ to +0.5%), not included.
   `std::complex` removed it (−2.6% ±4.2) but cost GCC +1.4% (±3.5); change 6 removes it on every compiler.
 - GCC, asymmetric Newton-Raphson power flow, 10,000 nodes, radial, single scenario (+12% in single-pass runs): with 3
   passes −1.1% (single scenario) / −0.0% (batch 1). The earlier rounds were unpaired and inconsistent.
+- clang-cl, symmetric short circuit, 100,000 nodes, +2.2% (±0.6) (lightly meshed grids +3 to +5%): code layout. The
+  scalar code on this path is the same as in #1770 apart from the `subtract_dot` product, and reverting that product
+  did not change it. With both heads built with `-falign-functions=64` (same 21 cases, 2 rounds of 2 passes each):
+  short circuit −0.0% (±1.3), lightly meshed 0.0%; without, in the same session, +1.5% (±2.2), lightly meshed +2.7%.
 
-**Open items** (small, confirmed with a second trial, not explained):
+**Open items** (small, not explained by a code change):
 
-- clang-cl, symmetric short circuit, 100,000 nodes: +2.2% (±0.6), lightly meshed grids +3 to +5%. Not affected by
-  change 6 (−0.2% ±1.5) or by the `std::complex` product revert.
 - Model construction at 10,000 nodes on the Windows builds (MSVC, clang-cl) is +5 to +15% slower in single-pass runs, but not
   with more passes or confirm rounds (clang-cl: +0.9%). The construction code is unchanged by this PR (only `#include
   <Eigen/Core>` lines removed; sparse/dense LU and block products are created lazily at the first calculation), so this
@@ -202,8 +204,7 @@ to +0.5%), not included.
   between #1770 and main, and again for change 6 alone, which does not touch construction at all (asymmetric, confirm
   round: MSVC +8.0% ±1.0, clang-cl +5.1% ±1.7; GCC −1.1%).
 
-Other single-pass hints (MSVC: all four; clang-cl model construction) disappeared in the confirm rounds. The clang-cl
-short-circuit item is the only one left open.
+Other single-pass hints (MSVC: all four; clang-cl model construction) disappeared in the confirm rounds.
 
 **Final head.** The branch head with the CI fixes (`a8a168299`) was timed against the benchmarked head (59-case plan, 3
 passes): within noise on GCC (sym −0.3% ±1.8, asym −1.1% ±2.1), clang (+0.6% / −0.7%) and clang-cl (−0.9% / −0.7%); MSVC
