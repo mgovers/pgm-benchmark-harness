@@ -157,3 +157,6 @@ p4z = { ref = "df0239e8445bc04146713371ce05d931e7897149" }
 p4z-gcc = { ref = "df0239e8445bc04146713371ce05d931e7897149", toolchain = "wsl-gcc" }
 p4z-clang = { ref = "df0239e8445bc04146713371ce05d931e7897149", toolchain = "wsl-clang" }
 p4z-clangcl = { ref = "df0239e8445bc04146713371ce05d931e7897149", toolchain = "clang-cl" }
+# Layout test for the clang-cl sc n100000 item: #1770 head and the #1772 fix head with 64-byte function alignment
+p2h-al-clangcl = { ref = "35eb90664e41a46405f7c7b10d689dcef54f4fce", toolchain = "clang-cl", cxxflags = "/clang:-falign-functions=64" }
+p4y-al-clangcl = { ref = "ec6a152366f1dd359866ede6af0db22eab6f03ef", toolchain = "clang-cl", cxxflags = "/clang:-falign-functions=64" }
