@@ -63,16 +63,32 @@ GN = [
 ]
 
 
-def ftable(caption, keys):
-    """Heat-map table for the 21-22 December runs: one column group per (data key, title) in `keys`."""
+C6 = jload("change6")
+C6_CONFIRM = [
+    ("all", "All symmetric"),
+    ("pfi", "PF iterative current"),
+    ("pfl", "PF linear current"),
+    ("sc", "Short circuit"),
+]
+C6_BROAD = [
+    ("sym_all", "Symmetric, all (excl. construction)"),
+    ("pf", "Power flow"),
+    ("sc", "Short circuit"),
+    ("se", "State estimation"),
+    ("asym_all", "Asymmetric, all (excl. construction)"),
+]
+
+
+def ftable(caption, keys, rows=GN, data=FN):
+    """Heat-map table for the 21-23 December runs: one column group per (data key, title) in `keys`, one row per `rows`."""
     h = ['<div class="scroll"><table><caption>' + caption + "</caption><thead><tr><th></th>"]
     h += [f'<th colspan="4" class="grp">{t}</th>' for _, t in keys]
     h.append("</tr><tr><th></th>" + "".join(f"<th>{n}</th>" for _ in keys for n in KN) + "</tr></thead><tbody>")
-    for g, name in GN:
-        h.append(f'<tr class="tot"><th>{name}</th>' if g == "all" else f"<tr><th>{name}</th>")
+    for g, name in rows:
+        h.append(f'<tr class="tot"><th>{name}</th>' if g in ("all", "sym_all") else f"<tr><th>{name}</th>")
         for key, _ in keys:
             for j, k in enumerate(K):
-                c = FN[key][k][g]
+                c = data[key][k][g]
                 m = c["mean"]
                 a = min(0.95, 0.04 * abs(m))
                 bg = "var(--n0)" if abs(m) < 1 else f"rgb(var(--{'g' if m < 0 else 'r'}) / calc(var(--amp) * {a:.2f}))"
@@ -109,6 +125,23 @@ page = (
         "@@T_FINAL_SYM@@",
         ftable("Symmetric, broad run, 1 pass (937 planned, 924 completed cases): #4 vs #2", [("p4_sym", "#4 vs #2")]),
     )
+)
+page = page.replace(
+    "@@T_C6_CONFIRM@@",
+    ftable(
+        "Change 6, symmetric confirm rounds, 311 cases, 2 passes: with vs without",
+        [("confirm_sym", "#4 with change 6 vs #4 without")],
+        C6_CONFIRM,
+        C6,
+    ),
+).replace(
+    "@@T_C6_BROAD@@",
+    ftable(
+        "Change 6, broad runs (symmetric 3 passes, asymmetric 1 pass): with vs without",
+        [("broad", "#4 with change 6 vs #4 without")],
+        C6_BROAD,
+        C6,
+    ),
 )
 Path("docs/overview/index.html").write_text(page, encoding="utf-8")
 print("ok", len(page))
