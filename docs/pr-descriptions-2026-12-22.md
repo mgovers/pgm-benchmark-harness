@@ -202,7 +202,9 @@ to +0.5%), not included.
   <Eigen/Core>` lines removed; sparse/dense LU and block products are created lazily at the first calculation), so this
   is most likely code layout or allocation behaviour at a size threshold, not computation. The same pattern appears
   between #1770 and main, and again for change 6 alone, which does not touch construction at all (asymmetric, confirm
-  round: MSVC +8.0% ±1.0, clang-cl +5.1% ±1.7; GCC −1.1%).
+  round: MSVC +8.0% ±1.0, clang-cl +5.1% ±1.7; GCC −1.1%). A dedicated clang-cl run of these 6 cases (#1770 head vs
+  this head, 2 rounds of 4 passes) shows no effect: +0.3% (±0.9), and +0.9% (±0.7) with 64-byte function alignment.
+  So it depends on the run, not on the code.
 
 Other single-pass hints (MSVC: all four; clang-cl model construction) disappeared in the confirm rounds.
 
